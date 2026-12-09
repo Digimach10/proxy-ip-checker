@@ -1,0 +1,12 @@
+{
+  "name": "proxy-ip-checker",
+  "version": "1.0.0",
+  "description": "Detects whether a proxy is sticky or rotating by recording the IP on a chain of redirects",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
