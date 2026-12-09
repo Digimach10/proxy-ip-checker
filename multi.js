@@ -18,7 +18,10 @@ const PORT = Number(process.env.PORT) || 3000;
 const ONLINE = !!process.env.RENDER || process.env.ONLINE === '1';
 const HOST = process.env.HOST || (ONLINE ? '0.0.0.0' : '127.0.0.1');
 // Online, the page is locked with a password (set ACCESS_PASSWORD on Render). On your PC no password is needed.
-const ACCESS_PASSWORD = process.env.ACCESS_PASSWORD || '';
+// (On your own server the install script stores it in a file instead: ACCESS_PASSWORD_FILE.)
+const ACCESS_PASSWORD = process.env.ACCESS_PASSWORD_FILE
+  ? require('fs').readFileSync(process.env.ACCESS_PASSWORD_FILE, 'utf8').replace(/\r?\n$/, '')
+  : (process.env.ACCESS_PASSWORD || '');
 const CURL = process.platform === 'win32' ? 'curl.exe' : 'curl';
 let curlProblem = '';
 execFile(CURL, ['--version'], (err) => { if (err) curlProblem = `The "curl" program was not found on this server (${err.code || err.message}). Proxies cannot be tested.`; });
