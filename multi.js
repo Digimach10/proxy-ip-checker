@@ -300,9 +300,10 @@ th{font-size:12px;color:var(--mut);font-weight:600}.mono{font-family:ui-monospac
 .b{display:inline-block;width:14px;height:14px;border-radius:3px;margin:1px;vertical-align:middle}
 .b.e{background:repeating-linear-gradient(45deg,var(--bad),var(--bad) 2px,transparent 2px,transparent 4px);border:1px solid var(--bad)}
 .ipl{font-size:12px;line-height:1.6}.x{color:var(--bad)}.y{color:var(--ok)}
+.logout{position:absolute;top:16px;right:16px;font-size:13px;color:var(--mut)}
 .note{padding:8px 12px;border-radius:8px;background:var(--badbg);color:var(--bad);margin-top:8px}
 </style></head><body><div class="w">
-<div class="c"><h1>Proxy Quality Checker</h1><div class="m">Tests many proxies at once, checks each exit IP on proxycheck.io, and sorts them into GOOD and BAD. Runs on your PC only.</div></div>
+<div class="c" style="position:relative"><!--LOGOUT--><h1>Proxy Quality Checker</h1><div class="m">Tests many proxies at once, checks each exit IP on proxycheck.io, and sorts them into GOOD and BAD.</div></div>
 
 <div class="c"><h2>1. Your proxies</h2>
 <label class="t">One per line: <span class="mono">host:port</span> · <span class="mono">host:port:user:pass</span> · <span class="mono">user:pass@host:port</span> · <span class="mono">socks5://user:pass@host:port</span></label>
@@ -352,7 +353,7 @@ function cfg(){const o={};for(const k of FIELDS){o[k]=$(k).value;st.set(k,$(k).v
  st.set('flag',JSON.stringify(o.flags));st.set('ctype',JSON.stringify(o.types));st.set('reputation',o.reputation?'1':'0');return o}
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let timer=null,filter='all',last=null;
-async function post(u,b){return (await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})})).json()}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});if(r.status===401){location.href='/login';return {}}return r.json()}
 $('go').onclick=async()=>{const j=await post('/api/start',cfg());if(j.error){alert(j.error);return}filter='all';poll()};
 $('stop').onclick=()=>post('/api/stop');
 $('apply').onclick=async()=>{await post('/api/rejudge',cfg());poll()};
@@ -361,7 +362,7 @@ $('dlgood').onclick=()=>{location.href='/api/good'};
 $('copy').onclick=async()=>{const t=await (await fetch('/api/good?view=1')).text();if(!t){alert('No GOOD proxies yet.');return}
  try{await navigator.clipboard.writeText(t);$('copy').textContent='Copied '+t.split('\n').length+'!';setTimeout(()=>$('copy').textContent='Copy GOOD proxies',2000)}catch(e){prompt('Copy these:',t)}};
 let curlProblem='';
-async function poll(){clearTimeout(timer);const j=await (await fetch('/api/status')).json();last=j.run;curlProblem=j.curlProblem||'';render();if(j.run&&!j.run.done)timer=setTimeout(poll,1000)}
+async function poll(){clearTimeout(timer);const resp=await fetch('/api/status');if(resp.status===401){location.href='/login';return}const j=await resp.json();last=j.run;curlProblem=j.curlProblem||'';render();if(j.run&&!j.run.done)timer=setTimeout(poll,1000)}
 function ipLine(x,col){const i=x.info;const mark=x.problems===null?'':(x.problems.length?'<span class="x">✘ '+esc(x.problems.join(', '))+'</span>':'<span class="y">✔ clean</span>');
  const det=i?[i.iso&&(i.iso+(i.city?' '+i.city:'')),i.type,i.risk!=null&&'risk '+i.risk,i.flags.length&&i.flags.join('+'),i.provider].filter(Boolean).map(esc).join(' · '):'<span class="m">not checked</span>';
  return '<div><span class="b" style="background:'+col+';width:10px;height:10px"></span><span class="mono">'+esc(x.ip)+'</span>'+(x.count>1?' ×'+x.count:'')+' — '+det+' '+mark+'</div>'}
@@ -386,6 +387,67 @@ $('proxies').addEventListener('input',()=>st.set('proxies',$('proxies').value));
 poll();
 </script></body></html>`;
 
+// ---------- login (only when a password is set: online) ----------
+const SESSION_COOKIE = 'pqc_session';
+const SESSION_DAYS = 7;
+const failedLogins = new Map(); // ip -> { count, first }
+function sessionKey() { return crypto.createHash('sha256').update('pqc-session:' + ACCESS_PASSWORD).digest(); }
+function makeToken() {
+  const exp = String(Date.now() + SESSION_DAYS * 86400000);
+  return exp + '.' + crypto.createHmac('sha256', sessionKey()).update(exp).digest('hex');
+}
+function validToken(t) {
+  const m = /^(\d{10,16})\.([0-9a-f]{64})$/.exec(t || '');
+  if (!m || Number(m[1]) < Date.now()) return false;
+  const good = crypto.createHmac('sha256', sessionKey()).update(m[1]).digest();
+  return crypto.timingSafeEqual(good, Buffer.from(m[2], 'hex'));
+}
+function safeEqual(a, b) {
+  const x = crypto.createHash('sha256').update(String(a)).digest(), y = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(x, y);
+}
+function getCookie(req, name) {
+  for (const part of String(req.headers.cookie || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+  }
+  return '';
+}
+function clientIp(req) {
+  const fwd = req.headers['x-real-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (ONLINE && fwd) ? fwd : (req.socket.remoteAddress || '');
+}
+function tooManyAttempts(ip) {
+  const f = failedLogins.get(ip);
+  if (f && Date.now() - f.first > 15 * 60000) { failedLogins.delete(ip); return false; }
+  return !!f && f.count >= 10;
+}
+function noteFailedAttempt(ip) {
+  const f = failedLogins.get(ip) || { count: 0, first: Date.now() };
+  f.count++; failedLogins.set(ip, f);
+  if (failedLogins.size > 10000) failedLogins.clear();
+}
+function loginPage(error) {
+  const e = String(error).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sign in · Proxy Quality Checker</title><style>
+:root{--bg:#f5f6f8;--card:#fff;--fg:#15171a;--mut:#6b7280;--bd:#e2e4e8;--acc:#2563eb;--bad:#b91c1c;--badbg:#fee2e2}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1113;--card:#181a1d;--fg:#e8e9eb;--mut:#9aa0a6;--bd:#2a2d31;--acc:#60a5fa;--bad:#f87171;--badbg:#3a1616}}
+*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,Segoe UI,Arial,sans-serif;padding:16px}
+.card{width:100%;max-width:380px;background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:28px}
+h1{font-size:21px;margin:0 0 4px}.m{color:var(--mut);font-size:13.5px;margin-bottom:20px}
+label{font-size:13px;color:var(--mut);display:block;margin-bottom:6px}
+input{width:100%;padding:10px 12px;border:1px solid var(--bd);border-radius:9px;background:var(--bg);color:var(--fg);font:inherit}
+input:focus{outline:2px solid var(--acc);outline-offset:1px}
+button{width:100%;margin-top:16px;padding:11px;border:0;border-radius:9px;background:var(--acc);color:#fff;font:600 15px system-ui;cursor:pointer}
+.err{background:var(--badbg);color:var(--bad);padding:9px 12px;border-radius:9px;font-size:13.5px;margin-bottom:14px}
+</style></head><body><form class="card" method="post" action="/login">
+<h1>Proxy Quality Checker</h1><div class="m">Sign in to continue</div>
+${e ? `<div class="err">${e}</div>` : ''}
+<label for="pw">Password</label><input id="pw" name="password" type="password" autocomplete="current-password" autofocus required>
+<button type="submit">Sign in</button></form></body></html>`;
+}
+
 function readBody(req) {
   return new Promise(res => { let d = ''; req.on('data', c => { d += c; if (d.length > 5e6) req.destroy(); }); req.on('end', () => res(d)); });
 }
@@ -397,15 +459,33 @@ const server = http.createServer(async (req, res) => {
     return send(503, 'This tool is locked: set ACCESS_PASSWORD in Render (Environment tab), then it will start working.\n', 'text/plain; charset=utf-8');
   }
   if (ACCESS_PASSWORD) {
-    const m = String(req.headers.authorization || '').match(/^Basic (.+)$/);
-    const given = m ? Buffer.from(m[1], 'base64').toString().replace(/^[^:]*:/, '') : '';
-    const a = crypto.createHash('sha256').update(given).digest(), b = crypto.createHash('sha256').update(ACCESS_PASSWORD).digest();
-    if (!crypto.timingSafeEqual(a, b)) {
-      return send(401, 'Password needed.\n', 'text/plain', { 'WWW-Authenticate': 'Basic realm="Proxy Quality Checker", charset="UTF-8"' });
+    const https = req.headers['x-forwarded-proto'] === 'https';
+    const cookieBase = `HttpOnly; Path=/; SameSite=Lax${https ? '; Secure' : ''}`;
+    if (u.pathname === '/login') {
+      if (req.method === 'POST') {
+        const ip = clientIp(req);
+        if (tooManyAttempts(ip)) return send(429, loginPage('Too many wrong passwords. Please wait 15 minutes and try again.'), 'text/html; charset=utf-8');
+        const given = new URLSearchParams(await readBody(req)).get('password') || '';
+        if (safeEqual(given, ACCESS_PASSWORD)) {
+          failedLogins.delete(ip);
+          return send(302, '', 'text/plain', { Location: '/', 'Set-Cookie': `${SESSION_COOKIE}=${makeToken()}; Max-Age=${SESSION_DAYS * 86400}; ${cookieBase}` });
+        }
+        noteFailedAttempt(ip);
+        return send(401, loginPage('Wrong password. Please try again.'), 'text/html; charset=utf-8');
+      }
+      if (validToken(getCookie(req, SESSION_COOKIE))) return send(302, '', 'text/plain', { Location: '/' });
+      return send(200, loginPage(''), 'text/html; charset=utf-8');
+    }
+    if (u.pathname === '/logout') {
+      return send(302, '', 'text/plain', { Location: '/login', 'Set-Cookie': `${SESSION_COOKIE}=; Max-Age=0; ${cookieBase}` });
+    }
+    if (!validToken(getCookie(req, SESSION_COOKIE))) {
+      if (u.pathname.startsWith('/api/')) return send(401, '{"error":"login"}');
+      return send(302, '', 'text/plain', { Location: '/login' });
     }
   }
   try {
-    if (u.pathname === '/' && req.method === 'GET') return send(200, PAGE, 'text/html; charset=utf-8');
+    if (u.pathname === '/' && req.method === 'GET') return send(200, ACCESS_PASSWORD ? PAGE.replace('<!--LOGOUT-->', '<a class="logout" href="/logout">Log out</a>') : PAGE, 'text/html; charset=utf-8');
     if (u.pathname === '/api/status') return send(200, JSON.stringify(publicState()));
     if (req.method === 'POST' && u.pathname === '/api/start') {
       if (run && !run.done) return send(200, JSON.stringify({ error: 'A test is already running. Press Stop first.' }));
