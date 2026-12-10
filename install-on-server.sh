@@ -135,7 +135,7 @@ if [ "$CPORT" = "$QPORT" ]; then CPORT="$(free_port $((QPORT+1)))"; fi
 if [ "$QPORT" != "$QPORT_WANT" ]; then echo "  Port $QPORT_WANT is used by something else - using $QPORT instead."; fi
 if [ "$CPORT" != "$CPORT_WANT" ]; then echo "  Port $CPORT_WANT is used by something else - using $CPORT instead."; fi
 
-say "Password for the Proxy Quality Checker login page"
+say "Password for the ADMIN account (login username: admin)"
 OLD_PASS=""
 if [ -f "$PASS_FILE" ]; then OLD_PASS="$($SUDO cat "$PASS_FILE")"; fi
 while true; do
@@ -151,6 +151,11 @@ RUN_USER="$(id -un)"
 printf '%s' "$P1" | $SUDO tee "$PASS_FILE" >/dev/null
 $SUDO chown "$RUN_USER" "$PASS_FILE"
 $SUDO chmod 600 "$PASS_FILE"
+# Users, settings and the saved proxycheck.io key live here (kept when you update the tool)
+DATA_DIR=/var/lib/proxy-quality
+$SUDO mkdir -p "$DATA_DIR"
+$SUDO chown "$RUN_USER" "$DATA_DIR"
+$SUDO chmod 700 "$DATA_DIR"
 
 # ---------------------------------------------------------------- services
 say "Creating the background services"
@@ -168,6 +173,7 @@ Environment=PORT=$QPORT
 Environment=HOST=$QHOST
 Environment=ONLINE=1
 Environment=ACCESS_PASSWORD_FILE=$PASS_FILE
+Environment=DATA_DIR=$DATA_DIR
 Restart=always
 RestartSec=3
 User=$RUN_USER
@@ -248,6 +254,7 @@ EOF
   OKHTTPS=0
   for i in $(seq 1 12); do
     if curl -s --max-time 10 "https://$DOMAIN/login" | grep -q "Proxy Quality Checker"; then OKHTTPS=1; break; fi
+    if [ "$i" = 12 ]; then break; fi
     sleep 5
   done
   if [ "$OKHTTPS" = 1 ]; then echo "  https://$DOMAIN is working."
@@ -334,10 +341,10 @@ fi
 IP="$(curl -4 -s --max-time 5 https://api.ipify.org || hostname -I | awk '{print $1}')"
 printf '\n\033[1;32mALL DONE!\033[0m\n\n'
 if [ -n "$DOMAIN" ]; then
-  echo "  Proxy Quality Checker : https://$DOMAIN   (log in with the password you set)"
+  echo "  Proxy Quality Checker : https://$DOMAIN   (username: admin, password: the one you set)"
   echo "  Single IP checker     : http://$DOMAIN:$CPORT/check?n=10"
 else
-  echo "  Proxy Quality Checker : http://$IP:$QPORT   (log in with the password you set)"
+  echo "  Proxy Quality Checker : http://$IP:$QPORT   (username: admin, password: the one you set)"
   echo "  Single IP checker     : http://$IP:$CPORT/check?n=10"
 fi
 echo
