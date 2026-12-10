@@ -8,11 +8,13 @@
 # What it ADDS (and nothing else):
 #   - two background services: proxy-quality, ip-checker   (code lives in this folder)
 #   - /etc/proxy-quality.pass                              (your login password, readable only by the service)
-#   - with a domain: ONE new nginx file /etc/nginx/conf.d/proxy-quality-<domain>.conf
-#                    and a certificate for that one domain only
-# It never edits, moves or deletes any other website's files. nginx is only RELOADED (not restarted),
-# which keeps other websites online, and only after "nginx -t" says the whole setup is valid.
-# If anything fails, our new nginx file is removed again and everything is left as it was.
+#   - with a domain, on nginx: ONE new file /etc/nginx/conf.d/proxy-quality-<domain>.conf + a certificate
+#   - with a domain, on Caddy: ONE new file next to the Caddyfile (proxy-quality-<domain>.caddy) and,
+#                    after you type y, ONE "import" line at the end of the Caddyfile (backup made first).
+#                    Caddy gets the HTTPS certificate by itself.
+# It never edits, moves or deletes any other website's settings. The web server is only RELOADED (not
+# restarted), which keeps other websites online, and only after its own check says the setup is valid.
+# If anything fails, everything is put back exactly as it was.
 #
 # Safe to run again any time to update: press Enter at the password question to keep the old one.
 set -e
@@ -50,11 +52,46 @@ if [ -n "$DOMAIN" ]; then
   W80="$(listener 80)"; W443="$(listener 443)"
   echo "  Port 80 : ${W80:-free}"
   echo "  Port 443: ${W443:-free}"
-  for w in "$W80" "$W443"; do
-    if [ -n "$w" ] && [ "$w" != "nginx" ]; then
-      fail "Your websites are served by \"$w\", not nginx. To avoid touching your other app, this script stops here. Send this message to Claude."
-    fi
-  done
+  WEB="${W80:-$W443}"
+  if [ -n "$W80" ] && [ -n "$W443" ] && [ "$W80" != "$W443" ]; then
+    fail "Port 80 and 443 are served by two different programs ($W80 / $W443). To avoid touching your other app, this script stops here. Send this message to Claude."
+  fi
+  if [ -n "$WEB" ] && [ "$WEB" != "nginx" ] && [ "$WEB" != "caddy" ]; then
+    fail "Your websites are served by \"$WEB\" (this script supports nginx and Caddy). To avoid touching your other app, it stops here. Send this message to Claude."
+  fi
+  if [ -z "$WEB" ]; then WEB=nginx; fi
+fi
+
+if [ -n "$DOMAIN" ] && [ "$WEB" = "caddy" ]; then
+  # ---- Caddy: find its config file, check it is valid BEFORE we change anything
+  command -v caddy >/dev/null 2>&1 || fail "Caddy is running but the 'caddy' command was not found. Nothing was changed. Send this message to Claude."
+  CADDY_ARGS="$(ps -o args= -C caddy | head -n1)"
+  CADDY_CONF="$(printf '%s' "$CADDY_ARGS" | grep -oE -- '--config[ =][^ ]+' | head -n1 | sed -E 's/^--config[ =]//')"
+  echo "  Caddy is started with: $CADDY_ARGS"
+  if printf '%s' "$CADDY_ARGS" | grep -q -- '--resume' || [ -z "$CADDY_CONF" ] || [ ! -f "$CADDY_CONF" ]; then
+    fail "Could not find Caddy's config file (Caddy may be managed through its API). Nothing was changed. Send this message to Claude."
+  fi
+  case "$CADDY_CONF" in *.json) fail "Caddy uses a JSON config ($CADDY_CONF). Nothing was changed. Send this message to Claude." ;; esac
+  echo "  Caddy config file: $CADDY_CONF"
+  $SUDO caddy validate --config "$CADDY_CONF" --adapter caddyfile >/dev/null 2>&1 || fail "Caddy's existing setup does not pass its own check (before any change). Nothing was changed. Send this message to Claude."
+  CADDY_SITE_FILE="$(dirname "$CADDY_CONF")/proxy-quality-$DOMAIN.caddy"
+  IMPORT_LINE="import $CADDY_SITE_FILE"
+  if ! grep -qxF "$IMPORT_LINE" "$CADDY_CONF"; then
+    say "Permission needed to add ONE line to Caddy's main config"
+    echo "  Caddy reads all its websites from one file: $CADDY_CONF"
+    echo "  To add $DOMAIN as a SEPARATE site, this line will be added at the very end:"
+    echo
+    echo "      $IMPORT_LINE"
+    echo
+    echo "  Nothing else in that file changes. A backup copy is saved first, the new setup is checked"
+    echo "  before use, and Caddy is reloaded gently (your other websites stay online)."
+    echo "  If anything fails, the backup is put back automatically."
+    read -r -p "  Add this line? Type y and press Enter: " OKADD </dev/tty
+    [ "$OKADD" = "y" ] || [ "$OKADD" = "Y" ] || fail "You chose not to add the line. Nothing was changed."
+  fi
+fi
+
+if [ -n "$DOMAIN" ] && [ "$WEB" = "nginx" ]; then
   NEED_NGINX_INSTALL=0
   if [ -z "$W80" ] && [ -z "$W443" ] && ! command -v nginx >/dev/null 2>&1; then NEED_NGINX_INSTALL=1; fi
   if command -v nginx >/dev/null 2>&1; then
@@ -83,7 +120,7 @@ else
   $SUDO apt-get install -y nodejs
 fi
 NODE_BIN="$(command -v node)"
-if [ -n "$DOMAIN" ]; then
+if [ -n "$DOMAIN" ] && [ "$WEB" = "nginx" ]; then
   if [ "$NEED_NGINX_INSTALL" = 1 ]; then echo "  Installing nginx..."; $SUDO apt-get update -y; $SUDO apt-get install -y nginx; fi
   command -v certbot >/dev/null 2>&1 || { echo "  Installing certbot..."; $SUDO apt-get update -y; $SUDO apt-get install -y certbot; }
 fi
@@ -171,8 +208,54 @@ if command -v ufw >/dev/null 2>&1 && $SUDO ufw status | grep -q "Status: active"
   for p in $OPEN_PORTS; do $SUDO ufw allow "$p/tcp" >/dev/null; done
 fi
 
+# ---------------------------------------------------------------- domain + https (Caddy)
+if [ -n "$DOMAIN" ] && [ "$WEB" = "caddy" ]; then
+  say "Adding $DOMAIN to Caddy (as its own separate site)"
+  BACKUP="$CADDY_CONF.backup-before-proxy-quality-$(date +%Y%m%d-%H%M%S)"
+  $SUDO cp -p "$CADDY_CONF" "$BACKUP"
+  echo "  Backup of Caddy's config saved as: $BACKUP"
+  SITE_EXISTED=0; [ -f "$CADDY_SITE_FILE" ] && SITE_EXISTED=1
+  if [ "$SITE_EXISTED" = 1 ]; then $SUDO cp -p "$CADDY_SITE_FILE" "$CADDY_SITE_FILE.prev"; fi
+
+  caddy_reload() {
+    if $SUDO systemctl is-active --quiet caddy 2>/dev/null; then $SUDO systemctl reload caddy
+    else $SUDO caddy reload --config "$CADDY_CONF" --adapter caddyfile; fi
+  }
+  caddy_undo() {
+    $SUDO cp -p "$BACKUP" "$CADDY_CONF"
+    if [ "$SITE_EXISTED" = 1 ]; then $SUDO mv -f "$CADDY_SITE_FILE.prev" "$CADDY_SITE_FILE"; else $SUDO rm -f "$CADDY_SITE_FILE"; fi
+    caddy_reload >/dev/null 2>&1 || true
+    fail "$1 Caddy's config was put back exactly as it was, so your other websites are unchanged. Send the lines above to Claude."
+  }
+
+  $SUDO tee "$CADDY_SITE_FILE" >/dev/null <<EOF
+# Proxy Quality Checker - added by install-on-server.sh (only serves $DOMAIN)
+$DOMAIN {
+	reverse_proxy 127.0.0.1:$QPORT {
+		header_up X-Real-IP {remote_host}
+	}
+}
+EOF
+  $SUDO chmod 644 "$CADDY_SITE_FILE"
+  if ! grep -qxF "$IMPORT_LINE" "$CADDY_CONF"; then
+    printf '\n# Proxy Quality Checker (separate site, added by install-on-server.sh)\n%s\n' "$IMPORT_LINE" | $SUDO tee -a "$CADDY_CONF" >/dev/null
+  fi
+  if ! $SUDO caddy validate --config "$CADDY_CONF" --adapter caddyfile; then caddy_undo "Caddy did not accept the new setup."; fi
+  if ! caddy_reload; then caddy_undo "Caddy could not reload with the new setup."; fi
+  $SUDO rm -f "$CADDY_SITE_FILE.prev"
+  echo "  Caddy reloaded. It now gets the HTTPS certificate for $DOMAIN by itself (can take up to a minute)."
+
+  OKHTTPS=0
+  for i in $(seq 1 12); do
+    if curl -s --max-time 10 "https://$DOMAIN/login" | grep -q "Proxy Quality Checker"; then OKHTTPS=1; break; fi
+    sleep 5
+  done
+  if [ "$OKHTTPS" = 1 ]; then echo "  https://$DOMAIN is working."
+  else printf '\n\033[1;33m  Note: https://%s is not answering yet. Wait 2 minutes and open it in your browser. If it still fails, run: journalctl -u caddy -n 30 --no-pager   and send the result to Claude.\033[0m\n' "$DOMAIN"; fi
+fi
+
 # ---------------------------------------------------------------- domain + https (nginx)
-if [ -n "$DOMAIN" ]; then
+if [ -n "$DOMAIN" ] && [ "$WEB" = "nginx" ]; then
   NGINX_CONF="/etc/nginx/conf.d/proxy-quality-$DOMAIN.conf"
   WEBROOT=/var/www/proxy-quality-acme
   CERT_DIR="/etc/letsencrypt/live/$DOMAIN"
