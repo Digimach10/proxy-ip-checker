@@ -229,13 +229,34 @@ function generateProxies(o, providers) {
   if (mode === 'request' && count > 1) warnings.add('"Every request" proxies already give a new IP on each visit, so one line is usually enough.');
   return { lines, warnings: [...warnings] };
 }
+// People often paste the whole username from an example proxy ("user-abc-type-residential-country-us-...").
+// Keep only the account part; the generator adds the options itself.
+function baseUser(u) {
+  return String(u || '').trim().replace(/-(type|country|session|lifetime|rotation|state|city|zip|asn|os|udp)-.*$/i, '').slice(0, 200);
+}
+// FloppyData: get the proxy username + password automatically with an API key
+async function floppyFromApiKey(apiKey) {
+  const r = await fetch('https://api.floppydata.net/v2/proxy/rotating/connections', {
+    method: 'POST',
+    headers: { 'X-Api-Key': apiKey, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ type: 'residential', country: 'US', protocol: 'http', rotation: -1 }),
+    signal: AbortSignal.timeout(20000),
+  });
+  let j = {}; try { j = await r.json(); } catch {}
+  const c = j && j.connection;
+  if (!r.ok || !c || !c.username || !c.password) {
+    const msg = (j && (j.message || j.error || (j.errors && JSON.stringify(j.errors)))) || `HTTP ${r.status}`;
+    throw new Error(`FloppyData API did not return proxy details (${String(msg).slice(0, 200)}). Check the API key.`);
+  }
+  return { user: baseUser(c.username), pass: String(c.password), host: c.host || 'geo.g-w.info' };
+}
 function cleanProviders(b, old) {
   const out = JSON.parse(JSON.stringify(old));
   const port = (v, d) => { if (v === '' || v === null) return ''; const n = parseInt(v); return n > 0 && n < 65536 ? n : d; };
   const host = (v, d) => /^[A-Za-z0-9.-]{3,253}$/.test(String(v || '').trim()) ? String(v).trim() : d;
   for (const k of ['geonode', 'floppydata']) {
     const x = b && b[k]; if (!x) continue;
-    if (typeof x.user === 'string') out[k].user = x.user.trim().slice(0, 200);
+    if (typeof x.user === 'string') out[k].user = baseUser(x.user);
     if (typeof x.pass === 'string' && x.pass) out[k].pass = x.pass.slice(0, 200);
     if (x.removePass) out[k].pass = '';
     out[k].host = host(x.host, out[k].host);
@@ -243,9 +264,10 @@ function cleanProviders(b, old) {
   }
   return out;
 }
-let providers = (() => { const saved = load('providers.json', {}); return {
+let providers = (() => { const saved = load('providers.json', {}); const p = {
   geonode: { ...DEFAULT_PROVIDERS.geonode, ...(saved.geonode || {}) },
-  floppydata: { ...DEFAULT_PROVIDERS.floppydata, ...(saved.floppydata || {}) } }; })();
+  floppydata: { ...DEFAULT_PROVIDERS.floppydata, ...(saved.floppydata || {}) } };
+  p.geonode.user = baseUser(p.geonode.user); p.floppydata.user = baseUser(p.floppydata.user); return p; })();
 function publicProviders(isAdmin) {
   const out = {};
   for (const [k, v] of Object.entries(providers)) {
@@ -726,7 +748,10 @@ const PF={geonode:[['user','Username','text'],['pass','Password','password'],['h
 function fillProviders(){if(!isAdmin())return;
  $('provGrid').innerHTML=Object.keys(PF).map(k=>'<div><h2>'+(k==='geonode'?'Geonode':'FloppyData')+' '+(PV[k].configured?'<span class="tag G">set up</span>':'<span class="tag U">not set up</span>')+'</h2><div class="row" style="margin-top:0">'+
   PF[k].map(([f,l,t])=>'<div><label class="t">'+l+'</label><input id="pv_'+k+'_'+f+'" type="'+t+'" autocomplete="off" style="width:'+(t==='number'?'110px':'200px')+'" '+(f==='pass'?'placeholder="'+(PV[k].passSet?'Saved - type to replace':'')+'"':'value="'+esc(PV[k][f])+'"')+'></div>').join('')+
-  '</div><div class="row"><button class="small" data-psave="'+k+'">Save</button><button class="sec small" data-ptest="'+k+'">Test connection</button><span class="m" id="pmsg_'+k+'"></span></div></div>').join('');
+  '</div><div class="row"><button class="small" data-psave="'+k+'">Save</button><button class="sec small" data-ptest="'+k+'">Test connection</button><span class="m" id="pmsg_'+k+'"></span></div>'+
+  (k==='floppydata'?'<div class="row"><div><label class="t">Or fill automatically with your FloppyData API key (app.floppydata.com/api-keys)</label><input id="fdApiKey" type="password" autocomplete="off" style="width:260px" placeholder="API key"></div><button class="sec small" id="fdApiBtn">Fill from API key</button></div>':'')+'</div>').join('');
+ if($('fdApiBtn'))$('fdApiBtn').onclick=async()=>{$('pmsg_floppydata').textContent='Asking FloppyData…';const j=await api('/api/providers/floppy-api',{apiKey:$('fdApiKey').value});
+  if(j.error){$('pmsg_floppydata').innerHTML='<span class="x">'+esc(j.error)+'</span>';return}PV=j.providers;fillProviders();genUi();$('pmsg_floppydata').innerHTML='<span class="y">✔ Username and password filled from the API. Now click Test connection.</span>'};
  document.querySelectorAll('[data-psave]').forEach(b=>b.onclick=async()=>{const k=b.dataset.psave,o={};for(const [f] of PF[k])o[f]=$('pv_'+k+'_'+f).value;
   const j=await api('/api/providers',{[k]:o});if(j.error){$('pmsg_'+k).innerHTML='<span class="x">'+esc(j.error)+'</span>';return}
   PV=j.providers;fillProviders();genUi();$('pmsg_'+k).innerHTML='<span class="y">✔ Saved</span>'});
@@ -859,6 +884,17 @@ const server = http.createServer(async (req, res) => {
         save('providers.json', providers);
       }
       return json({ providers: publicProviders(admin), countries: COUNTRIES });
+    }
+    if (POST && u.pathname === '/api/providers/floppy-api') {
+      if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
+      const key = String((await readJson(req)).apiKey || '').trim();
+      if (!key) return json({ error: 'Paste your FloppyData API key first.' });
+      try {
+        const got = await floppyFromApiKey(key);
+        providers.floppydata = { ...providers.floppydata, ...got };
+        save('providers.json', providers);
+        return json({ ok: true, providers: publicProviders(true) });
+      } catch (e) { return json({ error: e.message }); }
     }
     if (POST && u.pathname === '/api/providers/test') {
       if (!admin) return json({ error: 'Only the admin can test providers.' }, 403);
