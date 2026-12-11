@@ -642,7 +642,7 @@ table.res td{vertical-align:middle;white-space:nowrap}table.res td.rs{white-spac
 button.cp{background:transparent;color:var(--mut);border:0;padding:2px 6px;font-size:14px;margin-left:2px}button.cp:hover{color:var(--acc)}
 button.cpall{background:transparent;color:var(--acc);border:0;padding:2px 6px;font-size:13px}button.done{color:var(--ok)!important}
 .seg{display:inline-flex;border:1px solid var(--bd);border-radius:8px;overflow:hidden}.seg button{background:transparent;color:var(--mut);border:0;border-radius:0;padding:5px 12px;font-size:12.5px}.seg button.on{background:var(--acc);color:#fff}
-table.acc{margin:4px 0 0}table.acc td,table.acc th{padding:5px 6px;vertical-align:middle}
+.hb{max-width:120px;white-space:normal;line-height:1}table.acc{margin:4px 0 0}table.acc td,table.acc th{padding:5px 6px;vertical-align:middle}
 </style></head><body><div class="w">
 <div class="c top"><div><h1>Proxy Quality Checker</h1><div class="m">Tests many proxies at once, checks each exit IP on proxycheck.io, and sorts them into GOOD and BAD.</div></div>
 <div class="who" id="who"></div></div>
@@ -845,8 +845,11 @@ function render(){const r=last;const warn=curlProblem?'<div class="c"><div class
  (r.bad.length?'<div class="note">Could not read these lines: '+r.bad.map(esc).join(', ')+'</div>':'')+'</div>';
  SHOWN=r.items.filter(it=>filter==='all'||(it.result&&it.result.verdict===filter));
  if(view==='list'){h+='<div class="c"><textarea readonly id="listBox" style="height:320px">'+esc(SHOWN.map(fmtItem).join('\n'))+'</textarea></div>';$('out').innerHTML=warn+h;wireRes();return}
- h+='<div class="c ov"><table class="res"><tr><th>#</th><th>Hostname</th><th>Port</th><th>Username</th><th>Password</th><th>Result</th><th></th></tr>';
+ h+='<div class="c ov"><table class="res"><tr><th>#</th><th>Hostname</th><th>Port</th><th>Username</th><th>Password</th><th>Hits</th><th>Result</th><th></th></tr>';
  SHOWN.forEach((it,i)=>{const p=it.parts||{},res=it.result;
+  const col={};let ci=0;for(const ip of it.seq)if(ip&&!(ip in col))col[ip]=PAL[ci++%PAL.length];
+  const boxes=it.seq.map((ip,n)=>ip?'<span class="b" style="background:'+col[ip]+'" title="Hit '+(n+1)+': '+esc(ip)+'"></span>':'<span class="b e" title="Hit '+(n+1)+': failed"></span>').join('');
+  const hitsCell='<td><div class="hb">'+boxes+'</div><div class="m">'+it.done+'/'+r.hits+' hits'+(res?' · '+res.success+'% worked':'')+'</div></td>';
   const cell=(f,v,cls)=>v?'<td class="'+(cls||'')+'"><span class="cv"'+(f==='user'?' title="'+esc(v)+'"':'')+'>'+esc(v)+'</span><button class="cp" data-i="'+i+'" data-k="'+f+'" title="Copy">⧉</button></td>':'<td class="m">—</td>';
   let out;
   if(!res)out='<span class="m">'+(it.status==='running'?'Testing '+it.done+'/'+r.hits+'…':'Waiting…')+'</span>';
@@ -854,7 +857,7 @@ function render(){const r=last;const warn=curlProblem?'<div class="c"><div class
    const sub=[inf&&inf.type,res.avg!=null&&res.avg.toFixed(1)+'s',res.rot&&res.rot.kind,inf&&inf.provider].filter(Boolean).map(esc).join(' · ');
    out=res.verdict==='GOOD'?'<span class="y">✔ '+(loc||'Works')+'</span>':'<span class="tag B">BAD</span> <span class="x">'+res.reasons.map(esc).join(', ')+'</span>'+(loc?'<div class="m">'+loc+'</div>':'');
    if(sub)out+='<div class="m">'+sub+'</div>'}
-  h+='<tr><td class="m">'+it.n+'</td>'+cell('host',p.host)+cell('port',p.port)+cell('user',p.user,'u')+cell('pass',p.pass)+'<td class="rs">'+out+'</td><td><button class="cpall" data-i="'+i+'" data-k="all">⧉ Copy</button></td></tr>'});
+  h+='<tr><td class="m">'+it.n+'</td>'+cell('host',p.host)+cell('port',p.port)+cell('user',p.user,'u')+cell('pass',p.pass)+hitsCell+'<td class="rs">'+out+'</td><td><button class="cpall" data-i="'+i+'" data-k="all">⧉ Copy</button></td></tr>'});
  $('out').innerHTML=warn+h+'</table></div>';wireRes()}
 let SHOWN=[],view=st.get('view')||'table';
 function fmtProxy(it,fmt){const p=it.parts;if(!p||!fmt||fmt==='original')return it.raw;const e=encodeURIComponent,hp=p.host+':'+p.port;
