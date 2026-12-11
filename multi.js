@@ -629,7 +629,7 @@ th{font-size:12px;color:var(--mut);font-weight:600}.mono{font-family:ui-monospac
 <div><label class="t">OS</label><select id="gOs"><option value="">Any</option><option value="windows">Windows</option><option value="android">Android</option><option value="ios">iOS</option><option value="mac">macOS</option></select></div>
 </div>
 <div class="m" style="margin-top:8px">Empty / Any = the provider picks a random one for every proxy. To spread proxies, type several values separated by commas (e.g. <span class="mono">California, Texas, Florida</span>): each proxy gets a random one. <span id="gNote"></span></div>
-<div class="row"><button id="gGo">Generate &amp; test</button><button id="gOnly" class="sec">Generate only</button><span id="gMsg" class="m"></span></div>
+<div class="row"><button id="gGo">Generate &amp; test</button><button id="gOnly" class="sec">Generate only</button><button id="gAdd" class="sec" title="Keep the proxies already in the list and add these below them">Add to list</button><span id="gMsg" class="m"></span></div>
 <div id="gWarn"></div>
 </div>
 
@@ -732,17 +732,18 @@ function genUi(){const fl=$('gProvider').value==='floppydata',c=PV[$('gProvider'
  $('gMinWrap').style.display=$('gChange').value==='minutes'?'':'none';
  $('gMinutes').max=fl?60:1440;$('gMinutes').min=fl?1:3;
  $('gNote').textContent=fl?'FloppyData: no ZIP or OS targeting; state OR city (not both); interval 1-60 minutes.':'Geonode: no mobile proxies; ZIP overrides state/city/ASN; interval 3-1440 minutes.';
- const ok=!!c.configured;$('gGo').disabled=$('gOnly').disabled=!ok;
+ const ok=!!c.configured;$('gGo').disabled=$('gOnly').disabled=$('gAdd').disabled=!ok;
  $('gMsg').innerHTML=ok?'':'<span class="x">'+($('gProvider').value==='geonode'?'Geonode':'FloppyData')+' is not set up yet'+(isAdmin()?' - add it under Proxy providers below.':' - ask the admin.')+'</span>'}
 GF.forEach(id=>$(id).addEventListener('change',()=>{st.set(id,$(id).value);genUi()}));
-async function generate(andTest){const b={};for(const id of GF)b[id.slice(1).toLowerCase()]=$(id).value;
+async function generate(andTest,append){const b={};for(const id of GF)b[id.slice(1).toLowerCase()]=$(id).value;
  const j=await api('/api/generate',b);
  if(j.error){$('gWarn').innerHTML='<div class="note">'+esc(j.error)+'</div>';return}
  $('gWarn').innerHTML=(j.warnings||[]).map(w=>'<div class="lock" style="margin:8px 0 0">'+esc(w)+'</div>').join('');
- $('proxies').value=j.lines.join('\n');st.set('proxies',$('proxies').value);$('fmt').value='original';
- $('gMsg').textContent=j.lines.length+' proxies generated and put in the list below.';
+ const keep=append?$('proxies').value.split('\n').map(x=>x.trim()).filter(x=>x&&!x.startsWith('#')&&!/^(1\.2\.3\.4|proxy\.geonode\.io:9000:myuser|socks5:\/\/user:pass@5\.6\.7\.8)/.test(x)):[];
+ $('proxies').value=keep.concat(j.lines).join('\n');st.set('proxies',$('proxies').value);$('fmt').value='original';
+ $('gMsg').textContent=append?j.lines.length+' proxies added. The list now has '+(keep.length+j.lines.length)+'. Change the options and add more, then click Start test.':j.lines.length+' proxies generated and put in the list below.';
  if(andTest)$('go').click()}
-$('gGo').onclick=()=>generate(true);$('gOnly').onclick=()=>generate(false);
+$('gGo').onclick=()=>generate(true,false);$('gOnly').onclick=()=>generate(false,false);$('gAdd').onclick=()=>generate(false,true);
 const PF={geonode:[['user','Username','text'],['pass','Password','password'],['host','Host','text'],['rotPort','Rotating port (HTTP)','number'],['stickyPort','Sticky port (HTTP)','number'],['stickySocksPort','Sticky port (SOCKS5)','number'],['rotSocksPort','Rotating port (SOCKS5, optional)','number']],
  floppydata:[['user','Username','text'],['pass','Password','password'],['host','Host','text'],['httpPort','HTTP port','number'],['httpsPort','HTTPS port','number'],['socksPort','SOCKS5 port','number']]};
 function fillProviders(){if(!isAdmin())return;
