@@ -728,7 +728,8 @@ function fillProviders(){if(!isAdmin())return;
   PF[k].map(([f,l,t])=>'<div><label class="t">'+l+'</label><input id="pv_'+k+'_'+f+'" type="'+t+'" autocomplete="off" style="width:'+(t==='number'?'110px':'200px')+'" '+(f==='pass'?'placeholder="'+(PV[k].passSet?'Saved - type to replace':'')+'"':'value="'+esc(PV[k][f])+'"')+'></div>').join('')+
   '</div><div class="row"><button class="small" data-psave="'+k+'">Save</button><button class="sec small" data-ptest="'+k+'">Test connection</button><span class="m" id="pmsg_'+k+'"></span></div></div>').join('');
  document.querySelectorAll('[data-psave]').forEach(b=>b.onclick=async()=>{const k=b.dataset.psave,o={};for(const [f] of PF[k])o[f]=$('pv_'+k+'_'+f).value;
-  const j=await api('/api/providers',{[k]:o});PV=j.providers;fillProviders();genUi();$('pmsg_'+k).innerHTML='<span class="y">✔ Saved</span>'});
+  const j=await api('/api/providers',{[k]:o});if(j.error){$('pmsg_'+k).innerHTML='<span class="x">'+esc(j.error)+'</span>';return}
+  PV=j.providers;fillProviders();genUi();$('pmsg_'+k).innerHTML='<span class="y">✔ Saved</span>'});
  document.querySelectorAll('[data-ptest]').forEach(b=>b.onclick=async()=>{const k=b.dataset.ptest;$('pmsg_'+k).textContent='Testing…';const j=await api('/api/providers/test',{provider:k});
   $('pmsg_'+k).innerHTML=j.ok?'<span class="y">✔ Works! Exit IP '+esc(j.ip)+'</span>':'<span class="x">'+esc(j.error)+'</span>'})}
 async function loadProviders(){const j=await api('/api/providers');PV=j.providers;
@@ -848,7 +849,13 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/providers') {
       if (POST) {
         if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
-        providers = cleanProviders(await readJson(req), providers);
+        const body = await readJson(req);
+        for (const k of ['geonode', 'floppydata']) {
+          if (body[k] && /@/.test(String(body[k].user || ''))) {
+            return json({ error: 'That looks like your login email. Use the PROXY username shown inside an example proxy on the provider\'s Proxies page (for Geonode it starts with geonode_), not your account email.' });
+          }
+        }
+        providers = cleanProviders(body, providers);
         save('providers.json', providers);
       }
       return json({ providers: publicProviders(admin), countries: COUNTRIES });
