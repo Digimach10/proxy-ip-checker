@@ -279,9 +279,12 @@ function cleanProviders(b, old) {
 }
 // Generator options only the admin chooses; users always get these values
 const LOCK_KEYS = ['change', 'minutes', 'protocol', 'state', 'city', 'zip', 'asn', 'os'];
-let genLock = { change: 'request', minutes: 10, protocol: 'any', state: '', city: '', zip: '', asn: '', os: '', ...load('genlock.json', {}) };
+const GENLOCK_DEFAULT = { v: 2, change: 'minutes', minutes: 15, protocol: 'http', state: '', city: '', zip: '', asn: '', os: '' };
+let genLock = (() => { const s = load('genlock.json', {});
+  // v2: the owner asked for "every 15 minutes, HTTP" for users - apply once over older saved choices
+  return s.v === 2 ? { ...GENLOCK_DEFAULT, ...s } : { ...s, ...GENLOCK_DEFAULT }; })();
 function cleanGenLock(b) {
-  const o = { ...genLock };
+  const o = { ...genLock, v: 2 };
   if (['request', 'minutes', 'sticky'].includes(b.change)) o.change = b.change;
   if (b.minutes !== undefined) o.minutes = Math.min(Math.max(parseInt(b.minutes) || 10, 1), 1440);
   if (['any', 'http', 'https', 'socks5'].includes(b.protocol)) o.protocol = b.protocol;
