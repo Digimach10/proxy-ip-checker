@@ -104,8 +104,9 @@ function parseProxy(line, defaultType) {
   if (at > 0 && /^[^:@]+:\d+$/.test(s.slice(at + 1))) {
     const cred = s.slice(0, at), hp = s.slice(at + 1);
     const ci = cred.indexOf(':');
-    user = ci >= 0 ? cred.slice(0, ci) : cred;
-    pass = ci >= 0 ? cred.slice(ci + 1) : '';
+    const dec = v => { try { return decodeURIComponent(v); } catch { return v; } };
+    user = dec(ci >= 0 ? cred.slice(0, ci) : cred);
+    pass = dec(ci >= 0 ? cred.slice(ci + 1) : '');
     const i = hp.lastIndexOf(':'); host = hp.slice(0, i); port = hp.slice(i + 1);
   } else {
     const parts = s.split(':');
@@ -117,7 +118,141 @@ function parseProxy(line, defaultType) {
   if (!host || !/^\d+$/.test(String(port))) return { bad: true, line: raw };
   if (type === 'socks5') type = 'socks5h';
   const auth = user ? `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@` : '';
-  return { raw, url: `${type}://${auth}${host}:${port}`, label: `${type.replace('socks5h', 'socks5')}://${user ? user + ':****@' : ''}${host}:${port}` };
+  const scheme = type.replace('socks5h', 'socks5');
+  return { raw, url: `${type}://${auth}${host}:${port}`, label: `${scheme}://${user ? user + ':****@' : ''}${host}:${port}`, parts: { scheme, host, port, user, pass } };
+}
+
+// Write a proxy in the format the person wants to copy it in
+function formatProxy(raw, p, fmt) {
+  if (!p || !fmt || fmt === 'original') return raw;
+  const e = encodeURIComponent, hp = `${p.host}:${p.port}`;
+  if (fmt === 'url') return `${p.scheme}://${p.user ? `${e(p.user)}:${e(p.pass)}@` : ''}${hp}`;
+  if (fmt === 'hpup') return p.user ? `${hp}:${p.user}:${p.pass}` : hp;
+  if (fmt === 'uphp') return p.user ? `${p.user}:${p.pass}@${hp}` : hp;
+  return raw;
+}
+
+// ---------- proxy generator (Geonode / FloppyData) ----------
+// Both providers have ONE gateway; the proxy is "ordered" through options inside the username.
+//   Geonode    : <user>-type-residential-country-US-state-x-city-y-zip-z-asn-n-os-ios-session-ID-lifetime-MIN
+//                rotating = port 9000 (new IP every request); sticky = port 10000 + session + lifetime (3-1440 min)
+//   FloppyData : <user>-type-residential-country-US-state-x|city-y-asn-n-session-ID-rotation-(-1 | 0 | 1..60)
+//                one port per protocol: http 10080, https 10443, socks5 10800
+const COUNTRIES = [['US','United States'],['GB','United Kingdom'],['CA','Canada'],['AU','Australia'],['DE','Germany'],['FR','France'],['IT','Italy'],['ES','Spain'],['NL','Netherlands'],['BE','Belgium'],['CH','Switzerland'],['AT','Austria'],['SE','Sweden'],['NO','Norway'],['DK','Denmark'],['FI','Finland'],['IE','Ireland'],['PT','Portugal'],['PL','Poland'],['CZ','Czechia'],['RO','Romania'],['HU','Hungary'],['GR','Greece'],['TR','Turkey'],['UA','Ukraine'],['RU','Russia'],['IN','India'],['PK','Pakistan'],['BD','Bangladesh'],['LK','Sri Lanka'],['NP','Nepal'],['AE','United Arab Emirates'],['SA','Saudi Arabia'],['IL','Israel'],['EG','Egypt'],['ZA','South Africa'],['NG','Nigeria'],['KE','Kenya'],['MA','Morocco'],['JP','Japan'],['KR','South Korea'],['CN','China'],['HK','Hong Kong'],['TW','Taiwan'],['SG','Singapore'],['MY','Malaysia'],['TH','Thailand'],['VN','Vietnam'],['ID','Indonesia'],['PH','Philippines'],['NZ','New Zealand'],['BR','Brazil'],['MX','Mexico'],['AR','Argentina'],['CL','Chile'],['CO','Colombia'],['PE','Peru']];
+const COUNTRY_CODES = new Set(COUNTRIES.map(c => c[0]));
+const DEFAULT_PROVIDERS = {
+  geonode: { user: '', pass: '', host: 'proxy.geonode.io', rotPort: 9000, stickyPort: 10000, stickySocksPort: 12000, rotSocksPort: '' },
+  floppydata: { user: '', pass: '', host: 'geo.g-w.info', httpPort: 10080, httpsPort: 10443, socksPort: 10800 },
+};
+const pick = a => a[crypto.randomInt(a.length)];
+const listOf = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
+const sessionId = () => 'pq' + crypto.randomBytes(8).toString('hex').slice(0, 14); // letters+digits only (Geonode: max 25)
+const plain = v => String(v).normalize('NFD').replace(/[̀-ͯ]/g, '');
+const geoVal = v => plain(v).toLowerCase().replace(/[^a-z0-9]/g, '');                         // "Baden-Württemberg" -> "badenwurttemberg"
+const floppyVal = v => plain(v).trim().replace(/\s+/g, '_').replace(/[^A-Za-z0-9_]/g, '');   // "New York" -> "New_York"
+
+function generateProxies(o, providers) {
+  const prov = o.provider === 'floppydata' ? 'floppydata' : 'geonode';
+  const P = providers[prov];
+  if (!P || !P.user || !P.pass) return { error: `${prov === 'geonode' ? 'Geonode' : 'FloppyData'} is not set up yet. The admin must save its username and password first.` };
+  const count = Math.min(Math.max(parseInt(o.count) || 1, 1), 200);
+  const warnings = new Set();
+  const mode = ['request', 'minutes', 'sticky'].includes(o.change) ? o.change : 'request';
+  const minutes = Math.max(parseInt(o.minutes) || 10, 1);
+  const country = String(o.country || 'any').toUpperCase();
+  if (country !== 'ANY' && !COUNTRY_CODES.has(country)) return { error: 'Unknown country.' };
+  const states = listOf(o.state), cities = listOf(o.city), zips = listOf(o.zip).map(z => z.replace(/[^A-Za-z0-9]/g, '')).filter(Boolean);
+  const asns = listOf(o.asn).map(a => a.replace(/^AS/i, '').replace(/\D/g, '')).filter(Boolean);
+  const os = ['windows', 'android', 'ios', 'mac'].includes(o.os) ? o.os : '';
+  let type = ['residential', 'mobile', 'datacenter'].includes(o.type) ? o.type : 'any';
+  let protocols = ['http', 'https', 'socks5'].includes(o.protocol) ? [o.protocol] : ['http', 'https', 'socks5'];
+  if (country === 'ANY' && (states.length || cities.length || zips.length || asns.length)) warnings.add('State, city, ZIP and ASN need a country, so they were ignored (country = Any).');
+
+  if (prov === 'geonode') {
+    if (type === 'mobile') return { error: 'Geonode does not offer mobile proxies. Choose Residential, Datacenter or Any.' };
+    if (protocols.length === 1 && protocols[0] === 'https') { protocols = ['http']; warnings.add('Geonode uses the same HTTP proxy for HTTPS websites, so the proxies are written as http://.'); }
+    protocols = protocols.filter(p => p !== 'https');
+    if (mode === 'request' && !P.rotSocksPort) {
+      if (protocols.length === 1 && protocols[0] === 'socks5') return { error: 'Geonode rotating SOCKS5 port is not saved. The admin can add it under Proxy providers, or choose HTTP / sticky.' };
+      protocols = protocols.filter(p => p !== 'socks5');
+    }
+    if (mode === 'minutes' && minutes < 3) warnings.add('Geonode keeps an IP for at least 3 minutes, so 3 minutes was used.');
+    if (zips.length && (states.length || cities.length || asns.length)) warnings.add('Geonode: ZIP overrides state, city and ASN, so those were left out.');
+  } else {
+    if (zips.length) warnings.add('FloppyData has no ZIP targeting, so ZIP was ignored.');
+    if (os) warnings.add('FloppyData has no OS targeting, so OS was ignored.');
+    if (states.length && cities.length) warnings.add('FloppyData cannot use state and city together, so only state was used.');
+    if (mode === 'minutes' && minutes > 60) warnings.add('FloppyData changes IP at most every 60 minutes, so 60 was used.');
+    if (country === 'ANY') warnings.add('FloppyData needs a country, so a random country was picked for each proxy.');
+    if (type === 'datacenter' && (states.length || cities.length || asns.length)) warnings.add('FloppyData: state, city and ASN work only with residential and mobile.');
+  }
+
+  const e = encodeURIComponent, lines = [];
+  for (let i = 0; i < count; i++) {
+    const protocol = pick(protocols);
+    const parts = [P.user];
+    let port;
+    if (prov === 'geonode') {
+      const t = type === 'any' ? '' : type;
+      if (t) parts.push('type', t);
+      if (country !== 'ANY') {
+        parts.push('country', country.toLowerCase()); // Geonode dashboard writes it lowercase: -country-us
+        if (zips.length) parts.push('zip', pick(zips));
+        else {
+          if (states.length) parts.push('state', geoVal(pick(states)));
+          if (cities.length) parts.push('city', geoVal(pick(cities)));
+          if (asns.length) parts.push('asn', pick(asns));
+        }
+      }
+      if (os) parts.push('os', os);
+      if (mode === 'request') port = protocol === 'socks5' ? P.rotSocksPort : P.rotPort;
+      else {
+        const life = mode === 'sticky' ? 1440 : Math.min(Math.max(minutes, 3), 1440);
+        parts.push('lifetime', life, 'session', sessionId()); // same order as the Geonode dashboard: -lifetime-15-session-abc
+        port = protocol === 'socks5' ? P.stickySocksPort : P.stickyPort;
+      }
+    } else {
+      const t = type === 'any' ? pick(['residential', 'mobile', 'datacenter']) : type;
+      const c = country === 'ANY' ? pick(COUNTRIES)[0] : country;
+      parts.push('type', t, 'country', c);
+      if (country !== 'ANY' && t !== 'datacenter') {
+        if (states.length) parts.push('state', floppyVal(pick(states)));
+        else if (cities.length) parts.push('city', floppyVal(pick(cities)));
+        if (asns.length) parts.push('asn', pick(asns));
+      }
+      if (mode === 'request') parts.push('rotation', '-1');
+      else parts.push('session', sessionId(), 'rotation', mode === 'sticky' ? 0 : Math.min(minutes, 60));
+      port = protocol === 'socks5' ? P.socksPort : protocol === 'https' ? P.httpsPort : P.httpPort;
+    }
+    lines.push(`${protocol}://${e(parts.join('-'))}:${e(P.pass)}@${P.host}:${port}`);
+  }
+  if (mode === 'request' && count > 1) warnings.add('"Every request" proxies already give a new IP on each visit, so one line is usually enough.');
+  return { lines, warnings: [...warnings] };
+}
+function cleanProviders(b, old) {
+  const out = JSON.parse(JSON.stringify(old));
+  const port = (v, d) => { if (v === '' || v === null) return ''; const n = parseInt(v); return n > 0 && n < 65536 ? n : d; };
+  const host = (v, d) => /^[A-Za-z0-9.-]{3,253}$/.test(String(v || '').trim()) ? String(v).trim() : d;
+  for (const k of ['geonode', 'floppydata']) {
+    const x = b && b[k]; if (!x) continue;
+    if (typeof x.user === 'string') out[k].user = x.user.trim().slice(0, 200);
+    if (typeof x.pass === 'string' && x.pass) out[k].pass = x.pass.slice(0, 200);
+    if (x.removePass) out[k].pass = '';
+    out[k].host = host(x.host, out[k].host);
+    for (const p of Object.keys(DEFAULT_PROVIDERS[k]).filter(n => /Port$/.test(n))) if (p in x) out[k][p] = port(x[p], out[k][p]);
+  }
+  return out;
+}
+let providers = (() => { const saved = load('providers.json', {}); return {
+  geonode: { ...DEFAULT_PROVIDERS.geonode, ...(saved.geonode || {}) },
+  floppydata: { ...DEFAULT_PROVIDERS.floppydata, ...(saved.floppydata || {}) } }; })();
+function publicProviders(isAdmin) {
+  const out = {};
+  for (const [k, v] of Object.entries(providers)) {
+    out[k] = { configured: !!(v.user && v.pass) };
+    if (isAdmin) { const { pass, ...rest } = v; Object.assign(out[k], rest, { passSet: !!pass }); }
+  }
+  return out;
 }
 
 // ---------- one request through a proxy ----------
@@ -289,7 +424,7 @@ async function startRun(user, proxiesText, type) {
     user, id: Date.now(), stopped: false, done: false, started: Date.now(), hits: s.hits, repOn: s.reputation,
     bad: parsed.filter(p => p.bad).map(p => p.line), rules: rulesFrom(s),
     pcMessage: '', pcBlocked: false, pcQueries: 0, keyGiven: !!s.key,
-    items: list.map((p, i) => ({ n: i + 1, raw: p.raw, label: p.label, url: p.url, hits: [], status: 'waiting', rep: null, result: null })),
+    items: list.map((p, i) => ({ n: i + 1, raw: p.raw, parts: p.parts, label: p.label, url: p.url, hits: [], status: 'waiting', rep: null, result: null })),
   };
   runs.set(user, r);
   let next = 0;
@@ -337,7 +472,7 @@ function runState(user) {
     },
   };
 }
-function goodList(user) { const r = runs.get(user); return r ? r.items.filter(it => it.result && it.result.verdict === 'GOOD').map(it => it.raw).join('\r\n') : ''; }
+function goodList(user, fmt) { const r = runs.get(user); return r ? r.items.filter(it => it.result && it.result.verdict === 'GOOD').map(it => formatProxy(it.raw, it.parts, fmt)).join('\r\n') : ''; }
 function csv(user) {
   const r = runs.get(user);
   if (!r) return '';
@@ -447,11 +582,34 @@ th{font-size:12px;color:var(--mut);font-weight:600}.mono{font-family:ui-monospac
 .lock{padding:8px 12px;border-radius:8px;background:var(--warnbg);color:var(--warn);font-size:13px;margin-bottom:12px}
 .saved{font-size:12.5px;color:var(--ok);margin-left:8px}.keyok{padding:8px 12px;border-radius:8px;background:var(--okbg);color:var(--ok);font-size:13px;display:inline-block}
 .hide{display:none!important}
+.gen input:not([type]){width:150px}#gCountry{max-width:220px}
 </style></head><body><div class="w">
 <div class="c top"><div><h1>Proxy Quality Checker</h1><div class="m">Tests many proxies at once, checks each exit IP on proxycheck.io, and sorts them into GOOD and BAD.</div></div>
 <div class="who" id="who"></div></div>
 
 <div class="lock hide" id="lockNote">Settings are managed by the admin. You can see them, but only the admin can change them.</div>
+
+<div class="c gen" id="genCard"><h2>Generate proxies <span class="m">from Geonode or FloppyData</span></h2>
+<div class="row" style="margin-top:0">
+<div><label class="t">Provider</label><select id="gProvider"><option value="geonode">Geonode</option><option value="floppydata">FloppyData</option></select></div>
+<div><label class="t">Country</label><select id="gCountry"></select></div>
+<div><label class="t">Proxy type</label><select id="gType"><option value="any">Any</option><option value="residential">Residential</option><option value="mobile">Mobile</option><option value="datacenter">Datacenter</option></select></div>
+<div><label class="t">IP changes</label><select id="gChange"><option value="request">Every request (rotating)</option><option value="minutes">Every … minutes (rotating interval)</option><option value="sticky">Keep same IP (sticky)</option></select></div>
+<div id="gMinWrap"><label class="t">Rotating interval (minutes)</label><input id="gMinutes" type="number" value="10" min="1" max="1440"></div>
+<div><label class="t">Protocol</label><select id="gProtocol"><option value="any">Any</option><option value="http">HTTP</option><option value="https">HTTPS</option><option value="socks5">SOCKS5</option></select></div>
+<div><label class="t">How many</label><input id="gCount" type="number" value="10" min="1" max="200"></div>
+</div>
+<div class="row">
+<div><label class="t">State</label><input id="gState" placeholder="Any"></div>
+<div><label class="t">City</label><input id="gCity" placeholder="Any"></div>
+<div><label class="t">ZIP</label><input id="gZip" placeholder="Any"></div>
+<div><label class="t">ASN / ISP number</label><input id="gAsn" placeholder="Any"></div>
+<div><label class="t">OS</label><select id="gOs"><option value="">Any</option><option value="windows">Windows</option><option value="android">Android</option><option value="ios">iOS</option><option value="mac">macOS</option></select></div>
+</div>
+<div class="m" style="margin-top:8px">Empty / Any = the provider picks a random one for every proxy. To spread proxies, type several values separated by commas (e.g. <span class="mono">California, Texas, Florida</span>): each proxy gets a random one. <span id="gNote"></span></div>
+<div class="row"><button id="gGo">Generate &amp; test</button><button id="gOnly" class="sec">Generate only</button><span id="gMsg" class="m"></span></div>
+<div id="gWarn"></div>
+</div>
 
 <div class="c"><h2>1. Your proxies</h2>
 <label class="t">One per line: <span class="mono">host:port</span> · <span class="mono">host:port:user:pass</span> · <span class="mono">user:pass@host:port</span> · <span class="mono">socks5://user:pass@host:port</span></label>
@@ -487,6 +645,10 @@ th{font-size:12px;color:var(--mut);font-weight:600}.mono{font-family:ui-monospac
 <button id="apply" class="sec" disabled title="Re-sort your last test with the current rules, no re-testing">Apply rules to last test</button></div>
 </div></div>
 
+<div class="c hide" id="provCard"><h2>Proxy providers (admin only)</h2>
+<div class="m">Copy the <b>username</b> and <b>password</b> from your provider dashboard. For the username, use the part that comes before <span class="mono">-type-</span> or <span class="mono">-country-</span> in an example proxy from the dashboard. Users never see these here, but every generated proxy contains them (a proxy cannot work without them), so a separate sub-user for this tool is a good idea.</div>
+<div class="grid" style="margin-top:12px" id="provGrid"></div></div>
+
 <div class="c hide" id="usersCard"><h2>Users <span class="m" id="usersMsg"></span></h2>
 <div class="ov"><table id="usersTable"></table></div>
 <div class="row"><div><label class="t">New username</label><input id="newUser" autocomplete="off" style="width:180px"></div>
@@ -495,6 +657,7 @@ th{font-size:12px;color:var(--mut);font-weight:600}.mono{font-family:ui-monospac
 <div class="m" style="margin-top:8px">Users can run tests and see the settings, but cannot change them. The admin password can only be changed with the server install script.</div></div>
 
 <div class="c"><div class="row" style="margin-top:0"><button id="go">Start test</button><button id="stop" class="sec" disabled>Stop</button>
+<select id="fmt" title="Format for copying / downloading GOOD proxies"><option value="original">Copy format: as in the list</option><option value="url">protocol://user:pass@host:port</option><option value="hpup">host:port:user:pass</option><option value="uphp">user:pass@host:port</option></select>
 <button id="copy" class="sec" disabled>Copy GOOD proxies</button><button id="dlgood" class="sec" disabled>Download GOOD list (.txt)</button><button id="dl" class="sec" disabled>Download full report (Excel)</button></div></div>
 <div id="out"></div>
 </div><script>
@@ -533,9 +696,46 @@ $('go').onclick=async()=>{st.set('type',$('type').value);const j=await api('/api
 $('stop').onclick=()=>api('/api/stop',{});
 $('apply').onclick=async()=>{await api('/api/rejudge',{});poll()};
 $('dl').onclick=()=>{location.href='/api/csv'};
-$('dlgood').onclick=()=>{location.href='/api/good'};
-$('copy').onclick=async()=>{const t=await (await fetch('/api/good?view=1')).text();if(!t){alert('No GOOD proxies yet.');return}
+$('dlgood').onclick=()=>{location.href='/api/good?fmt='+$('fmt').value};
+$('fmt').onchange=()=>st.set('fmt',$('fmt').value);
+$('copy').onclick=async()=>{const t=await (await fetch('/api/good?view=1&fmt='+$('fmt').value)).text();if(!t){alert('No GOOD proxies yet.');return}
  try{await navigator.clipboard.writeText(t);$('copy').textContent='Copied '+t.split('\n').length+'!';setTimeout(()=>$('copy').textContent='Copy GOOD proxies',2000)}catch(e){prompt('Copy these:',t)}};
+// ----- proxy generator
+let PV={};
+const GF=['gProvider','gCountry','gType','gChange','gMinutes','gProtocol','gCount','gState','gCity','gZip','gAsn','gOs'];
+function genUi(){const fl=$('gProvider').value==='floppydata',c=PV[$('gProvider').value]||{};
+ $('gZip').disabled=fl;$('gOs').disabled=fl;$('gZip').title=$('gOs').title=fl?'Not offered by FloppyData':'';
+ $('gType').querySelector('option[value=mobile]').disabled=!fl;if(!fl&&$('gType').value==='mobile')$('gType').value='any';
+ const noCountry=$('gCountry').value==='any';for(const id of ['gState','gCity','gZip','gAsn'])if(!(fl&&id==='gZip'))$(id).disabled=noCountry;
+ $('gMinWrap').style.display=$('gChange').value==='minutes'?'':'none';
+ $('gMinutes').max=fl?60:1440;$('gMinutes').min=fl?1:3;
+ $('gNote').textContent=fl?'FloppyData: no ZIP or OS targeting; state OR city (not both); interval 1-60 minutes.':'Geonode: no mobile proxies; ZIP overrides state/city/ASN; interval 3-1440 minutes.';
+ const ok=!!c.configured;$('gGo').disabled=$('gOnly').disabled=!ok;
+ $('gMsg').innerHTML=ok?'':'<span class="x">'+($('gProvider').value==='geonode'?'Geonode':'FloppyData')+' is not set up yet'+(isAdmin()?' - add it under Proxy providers below.':' - ask the admin.')+'</span>'}
+GF.forEach(id=>$(id).addEventListener('change',()=>{st.set(id,$(id).value);genUi()}));
+async function generate(andTest){const b={};for(const id of GF)b[id.slice(1).toLowerCase()]=$(id).value;
+ const j=await api('/api/generate',b);
+ if(j.error){$('gWarn').innerHTML='<div class="note">'+esc(j.error)+'</div>';return}
+ $('gWarn').innerHTML=(j.warnings||[]).map(w=>'<div class="lock" style="margin:8px 0 0">'+esc(w)+'</div>').join('');
+ $('proxies').value=j.lines.join('\n');st.set('proxies',$('proxies').value);$('fmt').value='original';
+ $('gMsg').textContent=j.lines.length+' proxies generated and put in the list below.';
+ if(andTest)$('go').click()}
+$('gGo').onclick=()=>generate(true);$('gOnly').onclick=()=>generate(false);
+const PF={geonode:[['user','Username','text'],['pass','Password','password'],['host','Host','text'],['rotPort','Rotating port (HTTP)','number'],['stickyPort','Sticky port (HTTP)','number'],['stickySocksPort','Sticky port (SOCKS5)','number'],['rotSocksPort','Rotating port (SOCKS5, optional)','number']],
+ floppydata:[['user','Username','text'],['pass','Password','password'],['host','Host','text'],['httpPort','HTTP port','number'],['httpsPort','HTTPS port','number'],['socksPort','SOCKS5 port','number']]};
+function fillProviders(){if(!isAdmin())return;
+ $('provGrid').innerHTML=Object.keys(PF).map(k=>'<div><h2>'+(k==='geonode'?'Geonode':'FloppyData')+' '+(PV[k].configured?'<span class="tag G">set up</span>':'<span class="tag U">not set up</span>')+'</h2><div class="row" style="margin-top:0">'+
+  PF[k].map(([f,l,t])=>'<div><label class="t">'+l+'</label><input id="pv_'+k+'_'+f+'" type="'+t+'" autocomplete="off" style="width:'+(t==='number'?'110px':'200px')+'" '+(f==='pass'?'placeholder="'+(PV[k].passSet?'Saved - type to replace':'')+'"':'value="'+esc(PV[k][f])+'"')+'></div>').join('')+
+  '</div><div class="row"><button class="small" data-psave="'+k+'">Save</button><button class="sec small" data-ptest="'+k+'">Test connection</button><span class="m" id="pmsg_'+k+'"></span></div></div>').join('');
+ document.querySelectorAll('[data-psave]').forEach(b=>b.onclick=async()=>{const k=b.dataset.psave,o={};for(const [f] of PF[k])o[f]=$('pv_'+k+'_'+f).value;
+  const j=await api('/api/providers',{[k]:o});PV=j.providers;fillProviders();genUi();$('pmsg_'+k).innerHTML='<span class="y">✔ Saved</span>'});
+ document.querySelectorAll('[data-ptest]').forEach(b=>b.onclick=async()=>{const k=b.dataset.ptest;$('pmsg_'+k).textContent='Testing…';const j=await api('/api/providers/test',{provider:k});
+  $('pmsg_'+k).innerHTML=j.ok?'<span class="y">✔ Works! Exit IP '+esc(j.ip)+'</span>':'<span class="x">'+esc(j.error)+'</span>'})}
+async function loadProviders(){const j=await api('/api/providers');PV=j.providers;
+ if(!$('gCountry').options.length)$('gCountry').innerHTML='<option value="any">Any</option>'+j.countries.map(c=>'<option value="'+c[0]+'">'+esc(c[1])+' ('+c[0]+')</option>').join('');
+ for(const id of GF){const v=st.get(id);if(v!==null)$(id).value=v}
+ genUi();fillProviders()}
+
 async function poll(){clearTimeout(timer);const j=await api('/api/status');last=j.run;curlProblem=j.curlProblem||'';render();if(j.run&&!j.run.done)timer=setTimeout(poll,1000)}
 function ipLine(x,col){const i=x.info;const mark=x.problems===null?'':(x.problems.length?'<span class="x">✘ '+esc(x.problems.join(', '))+'</span>':'<span class="y">✔ clean</span>');
  const det=i?[i.iso&&(i.iso+(i.city?' '+i.city:'')),i.type,i.risk!=null&&'risk '+i.risk,i.flags.length&&i.flags.join('+'),i.provider].filter(Boolean).map(esc).join(' · '):'<span class="m">not checked</span>';
@@ -561,7 +761,10 @@ function render(){const r=last;const warn=curlProblem?'<div class="c"><div class
  if(ME.auth)$('who').innerHTML='Signed in as <b>'+esc(ME.name)+'</b> <span class="tag '+(isAdmin()?'A':'U')+'">'+ME.role+'</span> · <a href="/logout">Log out</a>';
  if(!isAdmin()){document.querySelectorAll('.S').forEach(el=>el.disabled=true);$('lockNote').classList.remove('hide');$('keyAdmin').classList.add('hide');$('keyUser').classList.remove('hide')}
  if(isAdmin()&&ME.auth){$('usersCard').classList.remove('hide');loadUsers()}
+ if(isAdmin())$('provCard').classList.remove('hide');
  fillSettings(await api('/api/settings'));
+ {const f=st.get('fmt');if(f)$('fmt').value=f}
+ await loadProviders();
  const p=st.get('proxies');if(p!==null)$('proxies').value=p;const t=st.get('type');if(t)$('type').value=t;
  $('proxies').addEventListener('input',()=>st.set('proxies',$('proxies').value));
  poll();
@@ -636,8 +839,31 @@ const server = http.createServer(async (req, res) => {
     if (POST && u.pathname === '/api/rejudge') { rejudge(me.name); return json({ ok: true }); }
     const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
     if (u.pathname === '/api/good') {
-      if (u.searchParams.get('view')) return send(200, goodList(me.name), 'text/plain; charset=utf-8');
-      return send(200, goodList(me.name), 'text/plain; charset=utf-8', { 'Content-Disposition': `attachment; filename="good-proxies-${stamp}.txt"` });
+      const fmt = u.searchParams.get('fmt') || 'original';
+      if (u.searchParams.get('view')) return send(200, goodList(me.name, fmt), 'text/plain; charset=utf-8');
+      return send(200, goodList(me.name, fmt), 'text/plain; charset=utf-8', { 'Content-Disposition': `attachment; filename="good-proxies-${stamp}.txt"` });
+    }
+
+    // ----- proxy generator
+    if (u.pathname === '/api/providers') {
+      if (POST) {
+        if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
+        providers = cleanProviders(await readJson(req), providers);
+        save('providers.json', providers);
+      }
+      return json({ providers: publicProviders(admin), countries: COUNTRIES });
+    }
+    if (POST && u.pathname === '/api/providers/test') {
+      if (!admin) return json({ error: 'Only the admin can test providers.' }, 403);
+      const b = await readJson(req);
+      const g = generateProxies({ provider: b.provider, country: 'any', type: b.provider === 'floppydata' ? 'residential' : 'any', change: 'request', protocol: 'http', count: 1 }, providers);
+      if (g.error) return json({ error: g.error });
+      const p = parseProxy(g.lines[0], 'http');
+      const r = await fetchIp(p.url, 'https://api.ipify.org', 20);
+      return json(r.ip ? { ok: true, ip: r.ip, sample: p.label } : { error: `Could not connect (${r.err}). Check the username, password and host. Sample used: ${p.label}` });
+    }
+    if (POST && u.pathname === '/api/generate') {
+      return json(generateProxies(await readJson(req), providers));
     }
     if (u.pathname === '/api/csv') return send(200, '﻿' + csv(me.name), 'text/csv; charset=utf-8', { 'Content-Disposition': `attachment; filename="proxy-report-${stamp}.csv"` });
 
