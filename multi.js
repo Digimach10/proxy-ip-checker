@@ -277,6 +277,18 @@ function cleanProviders(b, old) {
   }
   return out;
 }
+// Generator options only the admin chooses; users always get these values
+const LOCK_KEYS = ['change', 'minutes', 'protocol', 'state', 'city', 'zip', 'asn', 'os'];
+let genLock = { change: 'request', minutes: 10, protocol: 'any', state: '', city: '', zip: '', asn: '', os: '', ...load('genlock.json', {}) };
+function cleanGenLock(b) {
+  const o = { ...genLock };
+  if (['request', 'minutes', 'sticky'].includes(b.change)) o.change = b.change;
+  if (b.minutes !== undefined) o.minutes = Math.min(Math.max(parseInt(b.minutes) || 10, 1), 1440);
+  if (['any', 'http', 'https', 'socks5'].includes(b.protocol)) o.protocol = b.protocol;
+  for (const k of ['state', 'city', 'zip', 'asn']) if (typeof b[k] === 'string') o[k] = b[k].trim().slice(0, 300);
+  if (['', 'windows', 'android', 'ios', 'mac'].includes(b.os)) o.os = b.os;
+  return o;
+}
 const newAccId = () => 'a' + crypto.randomBytes(5).toString('hex');
 let providers = (() => { const saved = load('providers.json', {}); const p = {};
   for (const k of ['geonode', 'floppydata']) {
@@ -659,7 +671,8 @@ button.cpall{background:transparent;color:var(--acc);border:0;padding:2px 6px;fo
 
 <div class="lock hide" id="lockNote">Settings are managed by the admin. You can see them, but only the admin can change them.</div>
 
-<div class="c gen" id="genCard"><h2>Generate proxies <span class="m">from Geonode or FloppyData</span></h2>
+<div class="c gen" id="genCard"><h2>Generate proxies <span class="m">from Geonode or FloppyData</span> <span class="saved" id="gSaved"></span></h2>
+<div class="lock hide" id="gLockNote">IP changes, rotating interval, protocol, state, city, ZIP, ASN and OS are set by the admin. You can choose the provider, sub-user, country, proxy type and how many.</div>
 <div class="row" style="margin-top:0">
 <div><label class="t">Provider</label><select id="gProvider"><option value="geonode">Geonode</option><option value="floppydata">FloppyData</option></select></div>
 <div><label class="t">Sub-user</label><select id="gAccount"></select></div>
@@ -802,8 +815,14 @@ function genUi(){const fl=$('gProvider').value==='floppydata',c=PV[$('gProvider'
  $('gMinutes').max=fl?60:1440;$('gMinutes').min=fl?1:3;
  $('gNote').textContent=fl?'FloppyData: no ZIP or OS targeting; state OR city (not both); interval 1-60 minutes.':'Geonode: no mobile proxies; ZIP overrides state/city/ASN; interval 3-1440 minutes.';
  const ok=!!c.configured;$('gGo').disabled=$('gOnly').disabled=$('gAdd').disabled=$('gAccount').disabled=!ok;
+ if(!isAdmin())for(const id of Object.values(LK))$(id).disabled=true;
  $('gMsg').innerHTML=ok?'':'<span class="x">'+($('gProvider').value==='geonode'?'Geonode':'FloppyData')+' is not set up yet'+(isAdmin()?' - add it under Proxy providers below.':' - ask the admin.')+'</span>'}
-GF.forEach(id=>$(id).addEventListener('change',()=>{st.set(id,$(id).value);if(id==='gProvider')fillAccounts();genUi()}));
+const LK={change:'gChange',minutes:'gMinutes',protocol:'gProtocol',state:'gState',city:'gCity',zip:'gZip',asn:'gAsn',os:'gOs'};
+let GL={};
+function applyLock(){for(const [k,id] of Object.entries(LK))if(GL[k]!==undefined)$(id).value=GL[k];
+ if(!isAdmin()){for(const id of Object.values(LK))$(id).disabled=true;$('gLockNote').classList.remove('hide')}}
+async function saveLock(){const o={};for(const [k,id] of Object.entries(LK))o[k]=$(id).value;const j=await api('/api/genlock',o);if(j.genLock){GL=j.genLock;$('gSaved').textContent='✔ Saved for all users';setTimeout(()=>$('gSaved').textContent='',1500)}}
+GF.forEach(id=>$(id).addEventListener('change',()=>{st.set(id,$(id).value);if(id==='gProvider')fillAccounts();if(isAdmin()&&Object.values(LK).includes(id))saveLock();genUi()}));
 $('gAccount').onchange=()=>st.set('gAccount_'+$('gProvider').value,$('gAccount').value);
 async function generate(andTest,append){const b={};for(const id of GF)b[id.slice(1).toLowerCase()]=$(id).value;b.account=$('gAccount').value;
  const j=await api('/api/generate',b);
@@ -857,7 +876,7 @@ function fillAccounts(){const k=$('gProvider').value,acc=(PV[k]&&PV[k].accounts)
 async function loadProviders(){const j=await api('/api/providers');PV=j.providers;
  if(!$('gCountry').options.length)$('gCountry').innerHTML='<option value="any">Any</option>'+j.countries.map(c=>'<option value="'+c[0]+'">'+esc(c[1])+' ('+c[0]+')</option>').join('');
  for(const id of GF){const v=st.get(id);if(v!==null)$(id).value=v}
- fillAccounts();genUi();fillProviders()}
+ GL=j.genLock||{};applyLock();fillAccounts();genUi();fillProviders()}
 
 async function poll(){clearTimeout(timer);const j=await api('/api/status');last=j.run;curlProblem=j.curlProblem||'';render();if(j.run&&!j.run.done)timer=setTimeout(poll,1000)}
 function ipLine(x,col){const i=x.info;const mark=x.problems===null?'':(x.problems.length?'<span class="x">✘ '+esc(x.problems.join(', '))+'</span>':'<span class="y">✔ clean</span>');
@@ -994,7 +1013,12 @@ const server = http.createServer(async (req, res) => {
         providers = cleanProviders(await readJson(req), providers);
         save('providers.json', providers);
       }
-      return json({ providers: publicProviders(admin), countries: COUNTRIES });
+      return json({ providers: publicProviders(admin), countries: COUNTRIES, genLock });
+    }
+    if (POST && u.pathname === '/api/genlock') {
+      if (!admin) return json({ error: 'Only the admin can change these options.' }, 403);
+      genLock = cleanGenLock(await readJson(req)); save('genlock.json', genLock);
+      return json({ genLock });
     }
     if (POST && u.pathname === '/api/providers/account') {
       if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
@@ -1030,7 +1054,9 @@ const server = http.createServer(async (req, res) => {
       return json(r.ip ? { ok: true, ip: r.ip, sample: p.label } : { error: `Could not connect (${r.err}). Check the username, password and host. Sample used: ${p.label}` });
     }
     if (POST && u.pathname === '/api/generate') {
-      return json(generateProxies(await readJson(req), providers));
+      const o = await readJson(req);
+      if (!admin) for (const k of LOCK_KEYS) o[k] = genLock[k]; // users cannot change the admin's choices
+      return json(generateProxies(o, providers));
     }
     if (u.pathname === '/api/csv') return send(200, '﻿' + csv(me.name), 'text/csv; charset=utf-8', { 'Content-Disposition': `attachment; filename="proxy-report-${stamp}.csv"` });
 
