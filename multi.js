@@ -141,9 +141,11 @@ function formatProxy(raw, p, fmt) {
 const COUNTRIES = [['US','United States'],['GB','United Kingdom'],['CA','Canada'],['AU','Australia'],['DE','Germany'],['FR','France'],['IT','Italy'],['ES','Spain'],['NL','Netherlands'],['BE','Belgium'],['CH','Switzerland'],['AT','Austria'],['SE','Sweden'],['NO','Norway'],['DK','Denmark'],['FI','Finland'],['IE','Ireland'],['PT','Portugal'],['PL','Poland'],['CZ','Czechia'],['RO','Romania'],['HU','Hungary'],['GR','Greece'],['TR','Turkey'],['UA','Ukraine'],['RU','Russia'],['IN','India'],['PK','Pakistan'],['BD','Bangladesh'],['LK','Sri Lanka'],['NP','Nepal'],['AE','United Arab Emirates'],['SA','Saudi Arabia'],['IL','Israel'],['EG','Egypt'],['ZA','South Africa'],['NG','Nigeria'],['KE','Kenya'],['MA','Morocco'],['JP','Japan'],['KR','South Korea'],['CN','China'],['HK','Hong Kong'],['TW','Taiwan'],['SG','Singapore'],['MY','Malaysia'],['TH','Thailand'],['VN','Vietnam'],['ID','Indonesia'],['PH','Philippines'],['NZ','New Zealand'],['BR','Brazil'],['MX','Mexico'],['AR','Argentina'],['CL','Chile'],['CO','Colombia'],['PE','Peru']];
 const COUNTRY_CODES = new Set(COUNTRIES.map(c => c[0]));
 const DEFAULT_PROVIDERS = {
-  geonode: { user: '', pass: '', host: 'proxy.geonode.io', rotPort: 9000, stickyPort: 10000, stickySocksPort: 12000, rotSocksPort: '' },
-  floppydata: { user: '', pass: '', host: 'geo.g-w.info', httpPort: 10080, httpsPort: 10443, socksPort: 10800 },
+  geonode: { accounts: [], host: 'proxy.geonode.io', rotPort: 9000, stickyPort: 10000, stickySocksPort: 12000, rotSocksPort: '' },
+  floppydata: { accounts: [], host: 'geo.g-w.info', httpPort: 10080, httpsPort: 10443, socksPort: 10800 },
 };
+// accounts = sub-users: [{ id, name, user, pass }]. "all" in the generator = a random sub-user for every proxy.
+const usable = P => (P.accounts || []).filter(a => a.user && a.pass);
 const pick = a => a[crypto.randomInt(a.length)];
 const listOf = s => String(s || '').split(',').map(x => x.trim()).filter(Boolean);
 const sessionId = () => 'pq' + crypto.randomBytes(8).toString('hex').slice(0, 14); // letters+digits only (Geonode: max 25)
@@ -154,7 +156,10 @@ const floppyVal = v => plain(v).trim().replace(/\s+/g, '_').replace(/[^A-Za-z0-9
 function generateProxies(o, providers) {
   const prov = o.provider === 'floppydata' ? 'floppydata' : 'geonode';
   const P = providers[prov];
-  if (!P || !P.user || !P.pass) return { error: `${prov === 'geonode' ? 'Geonode' : 'FloppyData'} is not set up yet. The admin must save its username and password first.` };
+  const all = P ? usable(P) : [];
+  if (!all.length) return { error: `${prov === 'geonode' ? 'Geonode' : 'FloppyData'} is not set up yet. The admin must add a sub-user (username and password) first.` };
+  const accs = !o.account || o.account === 'all' ? all : all.filter(a => a.id === o.account);
+  if (!accs.length) return { error: 'That sub-user no longer exists. Pick another one.' };
   const count = Math.min(Math.max(parseInt(o.count) || 1, 1), 200);
   const warnings = new Set();
   const mode = ['request', 'minutes', 'sticky'].includes(o.change) ? o.change : 'request';
@@ -190,7 +195,8 @@ function generateProxies(o, providers) {
   const e = encodeURIComponent, lines = [];
   for (let i = 0; i < count; i++) {
     const protocol = pick(protocols);
-    const parts = [P.user];
+    const A = pick(accs);
+    const parts = [A.user];
     let port;
     if (prov === 'geonode') {
       const t = type === 'any' ? '' : type;
@@ -224,7 +230,7 @@ function generateProxies(o, providers) {
       else parts.push('session', sessionId(), 'rotation', mode === 'sticky' ? 0 : Math.min(minutes, 60));
       port = protocol === 'socks5' ? P.socksPort : protocol === 'https' ? P.httpsPort : P.httpPort;
     }
-    lines.push(`${protocol}://${e(parts.join('-'))}:${e(P.pass)}@${P.host}:${port}`);
+    lines.push(`${protocol}://${e(parts.join('-'))}:${e(A.pass)}@${P.host}:${port}`);
   }
   if (mode === 'request' && count > 1) warnings.add('"Every request" proxies already give a new IP on each visit, so one line is usually enough.');
   return { lines, warnings: [...warnings] };
@@ -256,25 +262,49 @@ function cleanProviders(b, old) {
   const host = (v, d) => /^[A-Za-z0-9.-]{3,253}$/.test(String(v || '').trim()) ? String(v).trim() : d;
   for (const k of ['geonode', 'floppydata']) {
     const x = b && b[k]; if (!x) continue;
-    if (typeof x.user === 'string') out[k].user = baseUser(x.user);
-    if (typeof x.pass === 'string' && x.pass) out[k].pass = x.pass.slice(0, 200);
-    if (x.removePass) out[k].pass = '';
     out[k].host = host(x.host, out[k].host);
     for (const p of Object.keys(DEFAULT_PROVIDERS[k]).filter(n => /Port$/.test(n))) if (p in x) out[k][p] = port(x[p], out[k][p]);
   }
   return out;
 }
-let providers = (() => { const saved = load('providers.json', {}); const p = {
-  geonode: { ...DEFAULT_PROVIDERS.geonode, ...(saved.geonode || {}) },
-  floppydata: { ...DEFAULT_PROVIDERS.floppydata, ...(saved.floppydata || {}) } };
-  p.geonode.user = baseUser(p.geonode.user); p.floppydata.user = baseUser(p.floppydata.user); return p; })();
+const newAccId = () => 'a' + crypto.randomBytes(5).toString('hex');
+let providers = (() => { const saved = load('providers.json', {}); const p = {};
+  for (const k of ['geonode', 'floppydata']) {
+    const s = saved[k] || {};
+    const { user, pass, ...rest } = s;
+    p[k] = { ...DEFAULT_PROVIDERS[k], ...rest };
+    let accs = Array.isArray(s.accounts) ? s.accounts : [];
+    if (!accs.length && user) accs = [{ id: newAccId(), name: baseUser(user), user, pass: pass || '' }]; // older single-login version
+    p[k].accounts = accs.map(a => ({ id: a.id || newAccId(), name: a.name || baseUser(a.user), user: baseUser(a.user), pass: a.pass || '' }));
+  }
+  return p; })();
 function publicProviders(isAdmin) {
   const out = {};
   for (const [k, v] of Object.entries(providers)) {
-    out[k] = { configured: !!(v.user && v.pass) };
-    if (isAdmin) { const { pass, ...rest } = v; Object.assign(out[k], rest, { passSet: !!pass }); }
+    const { accounts, ...rest } = v;
+    out[k] = { configured: usable(v).length > 0, accounts: usable(v).map(a => ({ id: a.id, name: a.name })) };
+    if (isAdmin) Object.assign(out[k], rest, { accounts: accounts.map(a => ({ id: a.id, name: a.name, user: a.user, passSet: !!a.pass })) });
   }
   return out;
+}
+// add a new sub-user (no id) or change one (id); empty password = keep the saved one
+function saveAccount(k, b) {
+  const P = providers[k]; if (!P) return 'Unknown provider.';
+  const user = baseUser(b.user), pass = String(b.pass || '').slice(0, 200);
+  if (!user) return 'Type the sub-user\'s proxy username.';
+  if (/@/.test(user)) return 'That looks like your login email. Use the PROXY username shown inside an example proxy on the provider\'s Proxies page (for Geonode it starts with geonode_), not your account email.';
+  const name = String(b.name || '').trim().slice(0, 40) || user;
+  if (b.id) {
+    const a = P.accounts.find(x => x.id === b.id); if (!a) return 'That sub-user no longer exists.';
+    Object.assign(a, { name, user }); if (pass) a.pass = pass;
+  } else {
+    if (!pass) return 'Type the sub-user\'s proxy password.';
+    const same = P.accounts.find(x => x.user === user);
+    if (same) Object.assign(same, { name, pass });
+    else P.accounts.push({ id: newAccId(), name, user, pass });
+  }
+  save('providers.json', providers);
+  return null;
 }
 
 // ---------- one request through a proxy ----------
@@ -340,7 +370,8 @@ function slim(x) {
   return {
     risk: typeof x.risk === 'number' ? x.risk : null,
     type: n.type || null, provider: n.provider || n.organisation || null, asn: n.asn || null,
-    country: l.country || null, iso: l.isocode || null, city: l.city || null,
+    country: l.country || l.country_name || null, iso: l.isocode || l.country_code || null, city: l.city || l.city_name || null,
+    region: l.region || l.region_name || l.state || null,
     flags: ['proxy', 'vpn', 'tor', 'hosting', 'scraper', 'compromised', 'anonymous'].filter(f => d[f] === true),
     operator: x.operator && x.operator.name ? x.operator.name : null,
   };
@@ -490,7 +521,8 @@ function runState(user) {
       id: r.id, done: r.done, stopped: r.stopped, hits: r.hits, bad: r.bad, repOn: r.repOn,
       pcMessage: r.pcMessage, pcQueries: r.pcQueries, keyGiven: r.keyGiven,
       elapsed: Math.round((Date.now() - r.started) / 1000),
-      items: r.items.map(it => ({ n: it.n, label: it.label, status: it.status, done: it.hits.length, result: it.result, seq: it.hits.map(h => h.ip || null) })),
+      // parts (incl. password) go only to the person who ran this test - they pasted / generated these proxies themselves
+      items: r.items.map(it => ({ n: it.n, label: it.label, raw: it.raw, parts: it.parts, status: it.status, done: it.hits.length, result: it.result, seq: it.hits.map(h => h.ip || null) })),
     },
   };
 }
@@ -605,6 +637,12 @@ th{font-size:12px;color:var(--mut);font-weight:600}.mono{font-family:ui-monospac
 .saved{font-size:12.5px;color:var(--ok);margin-left:8px}.keyok{padding:8px 12px;border-radius:8px;background:var(--okbg);color:var(--ok);font-size:13px;display:inline-block}
 .hide{display:none!important}
 .gen input:not([type]){width:150px}#gCountry{max-width:220px}
+table.res td{vertical-align:middle;white-space:nowrap}table.res td.rs{white-space:normal;min-width:260px}
+.cv{font-family:ui-monospace,Consolas,monospace;font-size:12.5px}td.u .cv{display:inline-block;max-width:260px;overflow:hidden;text-overflow:ellipsis;vertical-align:middle}
+button.cp{background:transparent;color:var(--mut);border:0;padding:2px 6px;font-size:14px;margin-left:2px}button.cp:hover{color:var(--acc)}
+button.cpall{background:transparent;color:var(--acc);border:0;padding:2px 6px;font-size:13px}button.done{color:var(--ok)!important}
+.seg{display:inline-flex;border:1px solid var(--bd);border-radius:8px;overflow:hidden}.seg button{background:transparent;color:var(--mut);border:0;border-radius:0;padding:5px 12px;font-size:12.5px}.seg button.on{background:var(--acc);color:#fff}
+table.acc{margin:4px 0 0}table.acc td,table.acc th{padding:5px 6px;vertical-align:middle}
 </style></head><body><div class="w">
 <div class="c top"><div><h1>Proxy Quality Checker</h1><div class="m">Tests many proxies at once, checks each exit IP on proxycheck.io, and sorts them into GOOD and BAD.</div></div>
 <div class="who" id="who"></div></div>
@@ -614,6 +652,7 @@ th{font-size:12px;color:var(--mut);font-weight:600}.mono{font-family:ui-monospac
 <div class="c gen" id="genCard"><h2>Generate proxies <span class="m">from Geonode or FloppyData</span></h2>
 <div class="row" style="margin-top:0">
 <div><label class="t">Provider</label><select id="gProvider"><option value="geonode">Geonode</option><option value="floppydata">FloppyData</option></select></div>
+<div><label class="t">Sub-user</label><select id="gAccount"></select></div>
 <div><label class="t">Country</label><select id="gCountry"></select></div>
 <div><label class="t">Proxy type</label><select id="gType"><option value="any">Any</option><option value="residential">Residential</option><option value="mobile">Mobile</option><option value="datacenter">Datacenter</option></select></div>
 <div><label class="t">IP changes</label><select id="gChange"><option value="request">Every request (rotating)</option><option value="minutes">Every … minutes (rotating interval)</option><option value="sticky">Keep same IP (sticky)</option></select></div>
@@ -732,10 +771,11 @@ function genUi(){const fl=$('gProvider').value==='floppydata',c=PV[$('gProvider'
  $('gMinWrap').style.display=$('gChange').value==='minutes'?'':'none';
  $('gMinutes').max=fl?60:1440;$('gMinutes').min=fl?1:3;
  $('gNote').textContent=fl?'FloppyData: no ZIP or OS targeting; state OR city (not both); interval 1-60 minutes.':'Geonode: no mobile proxies; ZIP overrides state/city/ASN; interval 3-1440 minutes.';
- const ok=!!c.configured;$('gGo').disabled=$('gOnly').disabled=$('gAdd').disabled=!ok;
+ const ok=!!c.configured;$('gGo').disabled=$('gOnly').disabled=$('gAdd').disabled=$('gAccount').disabled=!ok;
  $('gMsg').innerHTML=ok?'':'<span class="x">'+($('gProvider').value==='geonode'?'Geonode':'FloppyData')+' is not set up yet'+(isAdmin()?' - add it under Proxy providers below.':' - ask the admin.')+'</span>'}
-GF.forEach(id=>$(id).addEventListener('change',()=>{st.set(id,$(id).value);genUi()}));
-async function generate(andTest,append){const b={};for(const id of GF)b[id.slice(1).toLowerCase()]=$(id).value;
+GF.forEach(id=>$(id).addEventListener('change',()=>{st.set(id,$(id).value);if(id==='gProvider')fillAccounts();genUi()}));
+$('gAccount').onchange=()=>st.set('gAccount_'+$('gProvider').value,$('gAccount').value);
+async function generate(andTest,append){const b={};for(const id of GF)b[id.slice(1).toLowerCase()]=$(id).value;b.account=$('gAccount').value;
  const j=await api('/api/generate',b);
  if(j.error){$('gWarn').innerHTML='<div class="note">'+esc(j.error)+'</div>';return}
  $('gWarn').innerHTML=(j.warnings||[]).map(w=>'<div class="lock" style="margin:8px 0 0">'+esc(w)+'</div>').join('');
@@ -744,24 +784,50 @@ async function generate(andTest,append){const b={};for(const id of GF)b[id.slice
  $('gMsg').textContent=append?j.lines.length+' proxies added. The list now has '+(keep.length+j.lines.length)+'. Change the options and add more, then click Start test.':j.lines.length+' proxies generated and put in the list below.';
  if(andTest)$('go').click()}
 $('gGo').onclick=()=>generate(true,false);$('gOnly').onclick=()=>generate(false,false);$('gAdd').onclick=()=>generate(false,true);
-const PF={geonode:[['user','Username','text'],['pass','Password','password'],['host','Host','text'],['rotPort','Rotating port (HTTP)','number'],['stickyPort','Sticky port (HTTP)','number'],['stickySocksPort','Sticky port (SOCKS5)','number'],['rotSocksPort','Rotating port (SOCKS5, optional)','number']],
- floppydata:[['user','Username','text'],['pass','Password','password'],['host','Host','text'],['httpPort','HTTP port','number'],['httpsPort','HTTPS port','number'],['socksPort','SOCKS5 port','number']]};
+const PF={geonode:[['host','Host','text'],['rotPort','Rotating port (HTTP)','number'],['stickyPort','Sticky port (HTTP)','number'],['stickySocksPort','Sticky port (SOCKS5)','number'],['rotSocksPort','Rotating port (SOCKS5, optional)','number']],
+ floppydata:[['host','Host','text'],['httpPort','HTTP port','number'],['httpsPort','HTTPS port','number'],['socksPort','SOCKS5 port','number']]};
+const PN={geonode:'Geonode',floppydata:'FloppyData'};
+function provChanged(j,k,msg){PV=j.providers;fillProviders();fillAccounts();genUi();if(msg)$('pmsg_'+k).innerHTML=msg}
 function fillProviders(){if(!isAdmin())return;
- $('provGrid').innerHTML=Object.keys(PF).map(k=>'<div><h2>'+(k==='geonode'?'Geonode':'FloppyData')+' '+(PV[k].configured?'<span class="tag G">set up</span>':'<span class="tag U">not set up</span>')+'</h2><div class="row" style="margin-top:0">'+
-  PF[k].map(([f,l,t])=>'<div><label class="t">'+l+'</label><input id="pv_'+k+'_'+f+'" type="'+t+'" autocomplete="off" style="width:'+(t==='number'?'110px':'200px')+'" '+(f==='pass'?'placeholder="'+(PV[k].passSet?'Saved - type to replace':'')+'"':'value="'+esc(PV[k][f])+'"')+'></div>').join('')+
-  '</div><div class="row"><button class="small" data-psave="'+k+'">Save</button><button class="sec small" data-ptest="'+k+'">Test connection</button><span class="m" id="pmsg_'+k+'"></span></div>'+
-  (k==='floppydata'?'<div class="row"><div><label class="t">Or fill automatically with your FloppyData API key (app.floppydata.com/api-keys)</label><input id="fdApiKey" type="password" autocomplete="off" style="width:260px" placeholder="API key"></div><button class="sec small" id="fdApiBtn">Fill from API key</button></div>':'')+'</div>').join('');
+ $('provGrid').innerHTML=Object.keys(PF).map(k=>{const P=PV[k],acc=P.accounts||[];
+  return '<div><h2>'+PN[k]+' '+(P.configured?'<span class="tag G">'+acc.length+' sub-user'+(acc.length===1?'':'s')+'</span>':'<span class="tag U">not set up</span>')+'</h2>'+
+  '<label class="t">Sub-users (each has its own proxy username and password)</label>'+
+  (acc.length?'<table class="acc"><tr><th>Name</th><th>Proxy username</th><th>Password</th><th></th></tr>'+acc.map(a=>'<tr><td><b>'+esc(a.name)+'</b></td><td class="mono">'+esc(a.user)+'</td><td class="m">'+(a.passSet?'•••••• saved':'<span class="x">missing</span>')+'</td><td style="white-space:nowrap">'+
+   '<button class="sec small" data-atest="'+k+'|'+a.id+'">Test</button> <button class="sec small" data-aedit="'+k+'|'+a.id+'">Edit</button> <button class="del" data-adel="'+k+'|'+a.id+'">Delete</button></td></tr>').join('')+'</table>':'<div class="m">No sub-users yet - add one below.</div>')+
+  '<div class="row"><input type="hidden" id="an_'+k+'_id"><div><label class="t">Name (optional)</label><input id="an_'+k+'_name" autocomplete="off" style="width:120px" placeholder="e.g. Team A"></div>'+
+  '<div><label class="t">Proxy username</label><input id="an_'+k+'_user" autocomplete="off" style="width:190px" placeholder="'+(k==='geonode'?'geonode_xxxx':'user-xxxx')+'"></div>'+
+  '<div><label class="t">Proxy password</label><input id="an_'+k+'_pass" type="password" autocomplete="new-password" style="width:170px"></div>'+
+  '<button class="small" data-aadd="'+k+'" id="an_'+k+'_btn">Add sub-user</button><button class="sec small hide" id="an_'+k+'_cancel">Cancel</button></div>'+
+  '<div style="margin-top:6px"><span class="m" id="pmsg_'+k+'"></span></div>'+
+  (k==='floppydata'?'<div class="row"><div><label class="t">Or add one automatically with your FloppyData API key (app.floppydata.com/api-keys)</label><input id="fdApiKey" type="password" autocomplete="off" style="width:260px" placeholder="API key"></div><button class="sec small" id="fdApiBtn">Add from API key</button></div>':'')+
+  '<details style="margin-top:10px"><summary class="m">Address and ports (normally no need to change)</summary><div class="row" style="margin-top:4px">'+
+  PF[k].map(([f,l,t])=>'<div><label class="t">'+l+'</label><input id="pv_'+k+'_'+f+'" type="'+t+'" autocomplete="off" style="width:'+(t==='number'?'110px':'200px')+'" value="'+esc(P[f])+'"></div>').join('')+
+  '<button class="sec small" data-psave="'+k+'">Save</button></div></details></div>'}).join('');
  if($('fdApiBtn'))$('fdApiBtn').onclick=async()=>{$('pmsg_floppydata').textContent='Asking FloppyData…';const j=await api('/api/providers/floppy-api',{apiKey:$('fdApiKey').value});
-  if(j.error){$('pmsg_floppydata').innerHTML='<span class="x">'+esc(j.error)+'</span>';return}PV=j.providers;fillProviders();genUi();$('pmsg_floppydata').innerHTML='<span class="y">✔ Username and password filled from the API. Now click Test connection.</span>'};
+  if(j.error){$('pmsg_floppydata').innerHTML='<span class="x">'+esc(j.error)+'</span>';return}provChanged(j,'floppydata','<span class="y">✔ Sub-user added from the API. Click Test next to it.</span>')};
+ const resetForm=k=>{for(const f of ['id','name','user','pass'])$('an_'+k+'_'+f).value='';$('an_'+k+'_btn').textContent='Add sub-user';$('an_'+k+'_cancel').classList.add('hide');$('an_'+k+'_pass').placeholder=''};
+ document.querySelectorAll('[data-aadd]').forEach(b=>{const k=b.dataset.aadd;$('an_'+k+'_cancel').onclick=()=>resetForm(k);
+  b.onclick=async()=>{const o={provider:k};for(const f of ['id','name','user','pass'])o[f]=$('an_'+k+'_'+f).value;
+   const j=await api('/api/providers/account',o);if(j.error){$('pmsg_'+k).innerHTML='<span class="x">'+esc(j.error)+'</span>';return}
+   provChanged(j,k,'<span class="y">✔ Saved. Click Test next to the sub-user to check it.</span>')}});
+ document.querySelectorAll('[data-aedit]').forEach(b=>b.onclick=()=>{const [k,id]=b.dataset.aedit.split('|'),a=PV[k].accounts.find(x=>x.id===id);
+  $('an_'+k+'_id').value=id;$('an_'+k+'_name').value=a.name;$('an_'+k+'_user').value=a.user;$('an_'+k+'_pass').value='';$('an_'+k+'_pass').placeholder='Saved - type to replace';
+  $('an_'+k+'_btn').textContent='Update sub-user';$('an_'+k+'_cancel').classList.remove('hide');$('an_'+k+'_name').focus()});
+ document.querySelectorAll('[data-adel]').forEach(b=>b.onclick=async()=>{const [k,id]=b.dataset.adel.split('|'),a=PV[k].accounts.find(x=>x.id===id);
+  if(!confirm('Remove sub-user "'+a.name+'" from this tool? (It stays in your '+PN[k]+' account.)'))return;provChanged(await api('/api/providers/account/delete',{provider:k,id}),k,'<span class="y">✔ Removed</span>')});
+ document.querySelectorAll('[data-atest]').forEach(b=>b.onclick=async()=>{const [k,id]=b.dataset.atest.split('|'),a=PV[k].accounts.find(x=>x.id===id);
+  $('pmsg_'+k).textContent='Testing "'+a.name+'"…';const j=await api('/api/providers/test',{provider:k,account:id});
+  $('pmsg_'+k).innerHTML=j.ok?'<span class="y">✔ "'+esc(a.name)+'" works! Exit IP '+esc(j.ip)+'</span>':'<span class="x">"'+esc(a.name)+'": '+esc(j.error)+'</span>'});
  document.querySelectorAll('[data-psave]').forEach(b=>b.onclick=async()=>{const k=b.dataset.psave,o={};for(const [f] of PF[k])o[f]=$('pv_'+k+'_'+f).value;
   const j=await api('/api/providers',{[k]:o});if(j.error){$('pmsg_'+k).innerHTML='<span class="x">'+esc(j.error)+'</span>';return}
-  PV=j.providers;fillProviders();genUi();$('pmsg_'+k).innerHTML='<span class="y">✔ Saved</span>'});
- document.querySelectorAll('[data-ptest]').forEach(b=>b.onclick=async()=>{const k=b.dataset.ptest;$('pmsg_'+k).textContent='Testing…';const j=await api('/api/providers/test',{provider:k});
-  $('pmsg_'+k).innerHTML=j.ok?'<span class="y">✔ Works! Exit IP '+esc(j.ip)+'</span>':'<span class="x">'+esc(j.error)+'</span>'})}
+  provChanged(j,k,'<span class="y">✔ Address and ports saved</span>')})}
+function fillAccounts(){const k=$('gProvider').value,acc=(PV[k]&&PV[k].accounts)||[],cur=st.get('gAccount_'+k)||'all';
+ $('gAccount').innerHTML=(acc.length>1?'<option value="all">All sub-users (random per proxy)</option>':'')+acc.map(a=>'<option value="'+esc(a.id)+'">'+esc(a.name)+'</option>').join('')||'<option value="all">-</option>';
+ $('gAccount').value=acc.some(a=>a.id===cur)?cur:$('gAccount').options[0].value}
 async function loadProviders(){const j=await api('/api/providers');PV=j.providers;
  if(!$('gCountry').options.length)$('gCountry').innerHTML='<option value="any">Any</option>'+j.countries.map(c=>'<option value="'+c[0]+'">'+esc(c[1])+' ('+c[0]+')</option>').join('');
  for(const id of GF){const v=st.get(id);if(v!==null)$(id).value=v}
- genUi();fillProviders()}
+ fillAccounts();genUi();fillProviders()}
 
 async function poll(){clearTimeout(timer);const j=await api('/api/status');last=j.run;curlProblem=j.curlProblem||'';render();if(j.run&&!j.run.done)timer=setTimeout(poll,1000)}
 function ipLine(x,col){const i=x.info;const mark=x.problems===null?'':(x.problems.length?'<span class="x">✘ '+esc(x.problems.join(', '))+'</span>':'<span class="y">✔ clean</span>');
@@ -771,19 +837,36 @@ function render(){const r=last;const warn=curlProblem?'<div class="c"><div class
  $('go').disabled=!r.done;$('stop').disabled=r.done;$('apply').disabled=!r.done;for(const b of ['copy','dlgood','dl'])$(b).disabled=false;
  const fin=r.items.filter(i=>i.result);const good=fin.filter(i=>i.result.verdict==='GOOD').length,bad=fin.length-good;
  let h='<div class="c"><div class="sum"><span class="m">'+(r.done?(r.stopped?'Stopped':'Finished'):'Testing…')+' · '+fin.length+' / '+r.items.length+' proxies · '+r.elapsed+'s'+(r.repOn?' · proxycheck checks used: '+r.pcQueries:'')+'</span>'+
- '<button class="pill '+(filter==='all'?'on':'')+'" data-f="all">All: '+r.items.length+'</button><button class="pill good '+(filter==='GOOD'?'on':'')+'" data-f="GOOD">GOOD: '+good+'</button><button class="pill badc '+(filter==='BAD'?'on':'')+'" data-f="BAD">BAD: '+bad+'</button></div>'+
+ '<button class="pill '+(filter==='all'?'on':'')+'" data-f="all">All: '+r.items.length+'</button><button class="pill good '+(filter==='GOOD'?'on':'')+'" data-f="GOOD">GOOD: '+good+'</button><button class="pill badc '+(filter==='BAD'?'on':'')+'" data-f="BAD">BAD: '+bad+'</button>'+
+ '<span style="flex:1"></span><span class="seg"><button class="'+(view==='table'?'on':'')+'" data-v="table">As table</button><button class="'+(view==='list'?'on':'')+'" data-v="list">As list</button></span>'+
+ '<button class="sec small" id="copyShown">⧉ Copy all</button><button class="sec small" id="dlShown">⤓ Download</button></div>'+
  (r.pcMessage?'<div class="note">'+esc(r.pcMessage)+'</div>':'')+
  (r.repOn&&!r.keyGiven?'<div class="m" style="margin-top:6px">No proxycheck.io key saved: limited to 100 IP checks per day.</div>':'')+
  (r.bad.length?'<div class="note">Could not read these lines: '+r.bad.map(esc).join(', ')+'</div>':'')+'</div>';
- h+='<div class="c ov"><table><tr><th>#</th><th>Proxy</th><th>Verdict</th><th>Speed</th><th>Works</th><th>Rotation</th><th>Exit IPs &amp; quality</th></tr>';
- for(const it of r.items){const res=it.result;if(filter!=='all'&&(!res||res.verdict!==filter))continue;
-  const col={};let ci=0;for(const ip of it.seq)if(ip&&!(ip in col))col[ip]=PAL[ci++%PAL.length];
-  const boxes=it.seq.map(ip=>ip?'<span class="b" style="background:'+col[ip]+'" title="'+esc(ip)+'"></span>':'<span class="b e" title="failed"></span>').join('');
-  if(!res){h+='<tr><td>'+it.n+'</td><td class="mono">'+esc(it.label)+'</td><td class="m">'+esc(it.status)+(it.status==='running'?' '+it.done+'/'+r.hits:'')+'</td><td></td><td></td><td>'+boxes+'</td><td></td></tr>';continue}
-  h+='<tr><td>'+it.n+'</td><td class="mono">'+esc(it.label)+'</td><td><span class="tag '+res.verdict[0]+'">'+res.verdict+'</span>'+(res.reasons.length?'<div class="m">'+res.reasons.map(esc).join('<br>')+'</div>':'')+'</td>'+
-   '<td>'+(res.avg!=null?res.avg.toFixed(1)+'s':'—')+'</td><td>'+res.success+'%</td><td>'+esc(res.rot.kind)+'<div>'+boxes+'</div></td><td class="ipl">'+res.ipRows.map(x=>ipLine(x,col[x.ip])).join('')+'</td></tr>'}
- $('out').innerHTML=warn+h+'</table></div>';
- document.querySelectorAll('.pill[data-f]').forEach(b=>b.onclick=()=>{filter=b.dataset.f;render()});}
+ SHOWN=r.items.filter(it=>filter==='all'||(it.result&&it.result.verdict===filter));
+ if(view==='list'){h+='<div class="c"><textarea readonly id="listBox" style="height:320px">'+esc(SHOWN.map(fmtItem).join('\n'))+'</textarea></div>';$('out').innerHTML=warn+h;wireRes();return}
+ h+='<div class="c ov"><table class="res"><tr><th>#</th><th>Hostname</th><th>Port</th><th>Username</th><th>Password</th><th>Result</th><th></th></tr>';
+ SHOWN.forEach((it,i)=>{const p=it.parts||{},res=it.result;
+  const cell=(f,v,cls)=>v?'<td class="'+(cls||'')+'"><span class="cv"'+(f==='user'?' title="'+esc(v)+'"':'')+'>'+esc(v)+'</span><button class="cp" data-i="'+i+'" data-k="'+f+'" title="Copy">⧉</button></td>':'<td class="m">—</td>';
+  let out;
+  if(!res)out='<span class="m">'+(it.status==='running'?'Testing '+it.done+'/'+r.hits+'…':'Waiting…')+'</span>';
+  else{const ip0=res.ipRows[0],inf=ip0&&ip0.info,loc=[inf&&inf.iso,inf&&inf.region,inf&&inf.city,ip0&&ip0.ip].filter(Boolean).map(esc).join(', ')+(res.ipRows.length>1?' <span class="m">+'+(res.ipRows.length-1)+' more IPs</span>':'');
+   const sub=[inf&&inf.type,res.avg!=null&&res.avg.toFixed(1)+'s',res.rot&&res.rot.kind,inf&&inf.provider].filter(Boolean).map(esc).join(' · ');
+   out=res.verdict==='GOOD'?'<span class="y">✔ '+(loc||'Works')+'</span>':'<span class="tag B">BAD</span> <span class="x">'+res.reasons.map(esc).join(', ')+'</span>'+(loc?'<div class="m">'+loc+'</div>':'');
+   if(sub)out+='<div class="m">'+sub+'</div>'}
+  h+='<tr><td class="m">'+it.n+'</td>'+cell('host',p.host)+cell('port',p.port)+cell('user',p.user,'u')+cell('pass',p.pass)+'<td class="rs">'+out+'</td><td><button class="cpall" data-i="'+i+'" data-k="all">⧉ Copy</button></td></tr>'});
+ $('out').innerHTML=warn+h+'</table></div>';wireRes()}
+let SHOWN=[],view=st.get('view')||'table';
+function fmtProxy(it,fmt){const p=it.parts;if(!p||!fmt||fmt==='original')return it.raw;const e=encodeURIComponent,hp=p.host+':'+p.port;
+ if(fmt==='url')return p.scheme+'://'+(p.user?e(p.user)+':'+e(p.pass)+'@':'')+hp;if(fmt==='hpup')return p.user?hp+':'+p.user+':'+p.pass:hp;if(fmt==='uphp')return p.user?p.user+':'+p.pass+'@'+hp:hp;return it.raw}
+const fmtItem=it=>fmtProxy(it,$('fmt').value);
+async function toClip(t,btn,okText){try{await navigator.clipboard.writeText(t)}catch(e){const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}
+ if(btn){const o=btn.innerHTML;btn.innerHTML=okText||'✓';btn.classList.add('done');setTimeout(()=>{btn.innerHTML=o;btn.classList.remove('done')},1200)}}
+function wireRes(){document.querySelectorAll('.pill[data-f]').forEach(b=>b.onclick=()=>{filter=b.dataset.f;render()});
+ document.querySelectorAll('.seg [data-v]').forEach(b=>b.onclick=()=>{view=b.dataset.v;st.set('view',view);render()});
+ $('copyShown').onclick=()=>{if(!SHOWN.length){alert('Nothing to copy.');return}toClip(SHOWN.map(fmtItem).join('\n'),$('copyShown'),'✓ Copied '+SHOWN.length)};
+ $('dlShown').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([SHOWN.map(fmtItem).join('\r\n')],{type:'text/plain'}));a.download=(filter==='all'?'all':filter.toLowerCase())+'-proxies.txt';a.click()};
+ document.querySelectorAll('#out [data-k]').forEach(b=>b.onclick=()=>{const it=SHOWN[+b.dataset.i],k=b.dataset.k;toClip(k==='all'?fmtItem(it):String(it.parts[k]),b,k==='all'?'✓ Copied':'✓')})}
 (async()=>{ME=await api('/api/me');
  if(ME.auth)$('who').innerHTML='Signed in as <b>'+esc(ME.name)+'</b> <span class="tag '+(isAdmin()?'A':'U')+'">'+ME.role+'</span> · <a href="/logout">Log out</a>';
  if(!isAdmin()){document.querySelectorAll('.S').forEach(el=>el.disabled=true);$('lockNote').classList.remove('hide');$('keyAdmin').classList.add('hide');$('keyUser').classList.remove('hide')}
@@ -875,16 +958,22 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/api/providers') {
       if (POST) {
         if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
-        const body = await readJson(req);
-        for (const k of ['geonode', 'floppydata']) {
-          if (body[k] && /@/.test(String(body[k].user || ''))) {
-            return json({ error: 'That looks like your login email. Use the PROXY username shown inside an example proxy on the provider\'s Proxies page (for Geonode it starts with geonode_), not your account email.' });
-          }
-        }
-        providers = cleanProviders(body, providers);
+        providers = cleanProviders(await readJson(req), providers);
         save('providers.json', providers);
       }
       return json({ providers: publicProviders(admin), countries: COUNTRIES });
+    }
+    if (POST && u.pathname === '/api/providers/account') {
+      if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
+      const b = await readJson(req);
+      const err = saveAccount(b.provider, b);
+      return json(err ? { error: err } : { ok: true, providers: publicProviders(true) });
+    }
+    if (POST && u.pathname === '/api/providers/account/delete') {
+      if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
+      const b = await readJson(req), P = providers[b.provider];
+      if (P) { P.accounts = P.accounts.filter(a => a.id !== b.id); save('providers.json', providers); }
+      return json({ ok: true, providers: publicProviders(true) });
     }
     if (POST && u.pathname === '/api/providers/floppy-api') {
       if (!admin) return json({ error: 'Only the admin can change provider settings.' }, 403);
@@ -892,15 +981,16 @@ const server = http.createServer(async (req, res) => {
       if (!key) return json({ error: 'Paste your FloppyData API key first.' });
       try {
         const got = await floppyFromApiKey(key);
-        providers.floppydata = { ...providers.floppydata, ...got };
-        save('providers.json', providers);
+        if (got.host) providers.floppydata.host = got.host;
+        const err = saveAccount('floppydata', { user: got.user, pass: got.pass, name: got.user });
+        if (err) return json({ error: err });
         return json({ ok: true, providers: publicProviders(true) });
       } catch (e) { return json({ error: e.message }); }
     }
     if (POST && u.pathname === '/api/providers/test') {
       if (!admin) return json({ error: 'Only the admin can test providers.' }, 403);
       const b = await readJson(req);
-      const g = generateProxies({ provider: b.provider, country: 'any', type: b.provider === 'floppydata' ? 'residential' : 'any', change: 'request', protocol: 'http', count: 1 }, providers);
+      const g = generateProxies({ provider: b.provider, account: b.account, country: 'any', type: b.provider === 'floppydata' ? 'residential' : 'any', change: 'request', protocol: 'http', count: 1 }, providers);
       if (g.error) return json({ error: g.error });
       const p = parseProxy(g.lines[0], 'http');
       const r = await fetchIp(p.url, 'https://api.ipify.org', 20);
