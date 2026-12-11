@@ -79,13 +79,23 @@ if (ADMIN_PASSWORD) {
 
 function today() { return new Date().toISOString().slice(0, 10); }
 let usageTimer = null;
+// usage.days = { 'YYYY-MM-DD': { username: checks } }  (kept for ~13 months)
+if (!usage.days) { const d = {}; if (usage.day) d[usage.day] = usage.byUser || {}; usage = { days: d }; }
 function countUsage(user, n) {
-  if (usage.day !== today()) usage = { day: today(), byUser: {} };
-  usage.byUser[user] = (usage.byUser[user] || 0) + n;
+  const d = today();
+  (usage.days[d] = usage.days[d] || {})[user] = (usage.days[d][user] || 0) + n;
+  const keys = Object.keys(usage.days).sort(); while (keys.length > 400) delete usage.days[keys.shift()];
   clearTimeout(usageTimer); usageTimer = setTimeout(() => save('usage.json', usage), 2000);
 }
-function usageToday(user) { return usage.day === today() ? (usage.byUser[user] || 0) : 0; }
-function usageTotal() { return usage.day === today() ? Object.values(usage.byUser).reduce((a, b) => a + b, 0) : 0; }
+function usageToday(user) { return (usage.days[today()] || {})[user] || 0; }
+function usageTotal() { return Object.values(usage.days[today()] || {}).reduce((a, b) => a + b, 0); }
+function usageHistory(from, to) {
+  const days = Object.keys(usage.days).filter(d => (!from || d >= from) && (!to || d <= to)).sort().reverse();
+  const totals = {};
+  for (const d of days) for (const [u, n] of Object.entries(usage.days[d])) totals[u] = (totals[u] || 0) + n;
+  return { days: days.map(d => ({ day: d, byUser: usage.days[d], total: Object.values(usage.days[d]).reduce((a, b) => a + b, 0) })),
+    totals: Object.entries(totals).sort((a, b) => b[1] - a[1]).map(([name, checks]) => ({ name, checks })) };
+}
 
 const runs = new Map();     // username -> last test run
 const ipCache = new Map();  // ip -> { t, info }
@@ -717,6 +727,12 @@ button.cpall{background:transparent;color:var(--acc);border:0;padding:2px 6px;fo
 <button id="addUser">Add user</button></div>
 <div class="m" style="margin-top:8px">Users can run tests and see the settings, but cannot change them. The admin password can only be changed with the server install script.</div></div>
 
+<div class="c hide" id="histCard"><h2>Usage history <span class="m">proxycheck.io checks per user, per day</span></h2>
+<div class="row" style="margin-top:0"><span class="seg" id="histQuick"><button data-q="0">Today</button><button data-q="1">Yesterday</button><button data-q="7" class="on">Last 7 days</button><button data-q="30">Last 30 days</button><button data-q="m">This month</button><button data-q="all">All</button></span>
+<div><label class="t">From</label><input type="date" id="hFrom"></div><div><label class="t">To</label><input type="date" id="hTo"></div><button class="sec small" id="hGo">Show</button></div>
+<div id="histOut" style="margin-top:12px"></div>
+<div class="m" style="margin-top:8px">Dates are in UTC (India time minus 5:30). History is kept for about 13 months.</div></div>
+
 <div class="c"><div class="row" style="margin-top:0"><button id="go">Start test</button><button id="stop" class="sec" disabled>Stop</button>
 <select id="fmt" title="Format for copying / downloading GOOD proxies"><option value="original">Copy format: as in the list</option><option value="url">protocol://user:pass@host:port</option><option value="hpup">host:port:user:pass</option><option value="uphp">user:pass@host:port</option></select>
 <button id="copy" class="sec" disabled>Copy GOOD proxies</button><button id="dlgood" class="sec" disabled>Download GOOD list (.txt)</button><button id="dl" class="sec" disabled>Download full report (Excel)</button></div></div>
@@ -751,6 +767,20 @@ async function loadUsers(){if(!isAdmin()||!ME.auth)return;const j=await api('/ap
  (u.role==='admin'?'':'<button class="sec small" data-pw="'+esc(u.name)+'">New password</button> <button class="del" data-del="'+esc(u.name)+'">Delete</button>')+'</td></tr>').join('');
  document.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{if(!confirm('Delete user "'+b.dataset.del+'"? They will be logged out.'))return;const r=await api('/api/users/delete',{username:b.dataset.del});if(r.error)alert(r.error);loadUsers()});
  document.querySelectorAll('[data-pw]').forEach(b=>b.onclick=async()=>{const p=prompt('New password for "'+b.dataset.pw+'" (min 8 characters):');if(!p)return;const r=await api('/api/users/password',{username:b.dataset.pw,password:p});alert(r.error||'Password changed. Tell the user their new password.');loadUsers()})}
+const dstr=d=>d.toISOString().slice(0,10);
+function histRange(q){const t=new Date();let f=new Date(t),to=new Date(t);
+ if(q==='all')return['',''];if(q==='m')f=new Date(Date.UTC(t.getUTCFullYear(),t.getUTCMonth(),1));
+ else if(q==='1'){f.setUTCDate(f.getUTCDate()-1);to=new Date(f)}else if(q!=='0')f.setUTCDate(f.getUTCDate()-(+q-1));return[dstr(f),dstr(to)]}
+async function loadHist(){const j=await api('/api/users/usage?from='+$('hFrom').value+'&to='+$('hTo').value);
+ const max=Math.max(1,...j.totals.map(x=>x.checks)),sum=j.totals.reduce((a,x)=>a+x.checks,0);
+ if(!j.days.length){$('histOut').innerHTML='<div class="m">No checks in this period.</div>';return}
+ const names=j.totals.map(x=>x.name);
+ $('histOut').innerHTML='<div class="grid"><div><label class="t">Who used it most ('+sum+' checks in total)</label><table><tr><th>#</th><th>User</th><th>Checks</th><th style="width:45%"></th></tr>'+
+  j.totals.map((x,i)=>'<tr><td class="m">'+(i+1)+'</td><td><b>'+esc(x.name)+'</b></td><td>'+x.checks+'</td><td><div style="background:var(--acc);height:10px;border-radius:5px;width:'+Math.max(2,Math.round(x.checks/max*100))+'%"></div></td></tr>').join('')+'</table></div>'+
+  '<div class="ov"><label class="t">Day by day</label><table><tr><th>Date</th><th>Total</th>'+names.map(n=>'<th>'+esc(n)+'</th>').join('')+'</tr>'+
+  j.days.map(d=>'<tr><td>'+d.day+'</td><td><b>'+d.total+'</b></td>'+names.map(n=>'<td>'+(d.byUser[n]||'<span class="m">0</span>')+'</td>').join('')+'</tr>').join('')+'</table></div></div>'}
+document.querySelectorAll('#histQuick [data-q]').forEach(b=>b.onclick=()=>{document.querySelectorAll('#histQuick button').forEach(x=>x.classList.toggle('on',x===b));[$('hFrom').value,$('hTo').value]=histRange(b.dataset.q);loadHist()});
+$('hGo').onclick=()=>{document.querySelectorAll('#histQuick button').forEach(x=>x.classList.remove('on'));loadHist()};
 $('addUser').onclick=async()=>{const r=await api('/api/users',{username:$('newUser').value.trim(),password:$('newPass').value});if(r.error){alert(r.error);return}
  $('usersMsg').textContent='User "'+$('newUser').value.trim()+'" added.';setTimeout(()=>$('usersMsg').textContent='',4000);$('newUser').value='';$('newPass').value='';loadUsers()};
 $('go').onclick=async()=>{st.set('type',$('type').value);const j=await api('/api/start',{proxies:$('proxies').value,type:$('type').value});if(j.error){alert(j.error);return}filter='all';poll()};
@@ -873,7 +903,7 @@ function wireRes(){document.querySelectorAll('.pill[data-f]').forEach(b=>b.oncli
 (async()=>{ME=await api('/api/me');
  if(ME.auth)$('who').innerHTML='Signed in as <b>'+esc(ME.name)+'</b> <span class="tag '+(isAdmin()?'A':'U')+'">'+ME.role+'</span> · <a href="/logout">Log out</a>';
  if(!isAdmin()){document.querySelectorAll('.S').forEach(el=>el.disabled=true);$('lockNote').classList.remove('hide');$('keyAdmin').classList.add('hide');$('keyUser').classList.remove('hide')}
- if(isAdmin()&&ME.auth){$('usersCard').classList.remove('hide');loadUsers()}
+ if(isAdmin()&&ME.auth){$('usersCard').classList.remove('hide');loadUsers();$('histCard').classList.remove('hide');[$('hFrom').value,$('hTo').value]=histRange('7');loadHist()}
  if(isAdmin())$('provCard').classList.remove('hide');
  fillSettings(await api('/api/settings'));
  {const f=st.get('fmt');if(f)$('fmt').value=f}
@@ -1007,6 +1037,10 @@ const server = http.createServer(async (req, res) => {
     // ----- user management (admin only)
     if (u.pathname.startsWith('/api/users')) {
       if (!admin || !AUTH) return json({ error: 'Only the admin can manage users.' }, 403);
+      if (u.pathname === '/api/users/usage' && !POST) {
+        const ok = v => /^\d{4}-\d{2}-\d{2}$/.test(v || '') ? v : '';
+        return json(usageHistory(ok(u.searchParams.get('from')), ok(u.searchParams.get('to'))));
+      }
       if (u.pathname === '/api/users' && !POST) {
         return json({ users: Object.entries(users).map(([name, x]) => ({ name, role: x.role, created: x.created, today: usageToday(name) }))
           .sort((a, b) => (a.role === 'admin' ? -1 : b.role === 'admin' ? 1 : a.name.localeCompare(b.name))) });
